@@ -20,7 +20,6 @@ the 9bf3920 nightly wheel::
         --beam-search-impl engine \\
         --max-num-seqs 64 \\
         --max-logprobs 32 \\
-        --no-async-scheduling \\
         --max-model-len 448
     python benchmarks/whisper_beam_search.py --base-url http://127.0.0.1:8000/v1
 """
@@ -207,7 +206,7 @@ def _transcribe(
 
     def field(name: str, value: str) -> None:
         body.extend(
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n"
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
             f"{value}\r\n".encode()
         )
 

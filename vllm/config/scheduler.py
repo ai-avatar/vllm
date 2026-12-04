@@ -277,8 +277,9 @@ class SchedulerConfig:
 
     - "frontend" (default): the existing client loop, one request per beam.
     - "engine": one group of sibling sequences. The encoder runs once and
-      decoder KV blocks are forked. Requires ``--no-async-scheduling``.
-      Set ``VLLM_BEAM_SEARCH_IMPL=engine`` to change the default.
+      decoder KV blocks are forked. Beam rows wait for the sampled logprobs
+      before their next token is scheduled; other requests keep async
+      scheduling. Set ``VLLM_BEAM_SEARCH_IMPL=engine`` to change the default.
     """
 
     async_scheduling: bool | None = None

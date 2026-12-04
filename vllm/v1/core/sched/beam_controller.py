@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
+from vllm.outputs import RequestError
 from vllm.v1.core.sched.beam import (
     Hypothesis,
     rank_hypotheses,
@@ -124,7 +125,23 @@ class BeamSearchController:
             missing = any(slot not in group.pending for slot in group.slots)
             if not group.slots or missing:
                 continue
-            self._step(group, outputs)
+            try:
+                self._step(group, outputs)
+            except Exception:
+                # A fork that runs out of blocks used to raise out of
+                # update_from_output and kill every in-flight request.
+                logger.exception(
+                    "Beam group %s failed; aborting it so the engine stays up.",
+                    group.request_id,
+                )
+                if group.request_id in self.groups:
+                    try:
+                        self._abort_into(group, outputs)
+                    except Exception:
+                        logger.exception(
+                            "Failed to abort beam group %s.", group.request_id
+                        )
+                        self._forget_group(group.request_id)
 
     def unscheduled_count(self, req_id: str, scheduled: dict[str, int]) -> int:
         group = self.groups[self.req_to_group[req_id]]
@@ -136,15 +153,96 @@ class BeamSearchController:
         for req_id in request_ids:
             group_id = self.req_to_group.get(req_id)
             members = (
-                self.groups[group_id].slots
-                if group_id in self.groups
-                else [req_id]
+                self.groups[group_id].slots if group_id in self.groups else [req_id]
             )
             for member in members:
                 if member not in seen:
                     seen.add(member)
                     expanded.append(member)
         return expanded
+
+    def admission(self, req_id: str, num_running: int) -> str:
+        """Whether a waiting beam parent may take a running slot.
+
+        Returns ``admit``, ``wait`` (rows are busy; leave it queued), or
+        ``reject`` (``beam_width`` can never fit in ``--max-num-seqs``).
+        """
+        group = self.groups.get(req_id)
+        if group is None or len(group.slots) != 1 or req_id != group.request_id:
+            return "admit"
+        limit = self.scheduler.max_num_running_reqs
+        if group.width > limit:
+            return "reject"
+        if num_running + group.width > limit:
+            return "wait"
+        return "admit"
+
+    def reserved_child_slots(self, req_id: str) -> int:
+        """Running slots a just-admitted parent will need for its siblings."""
+        group = self.groups.get(req_id)
+        if group is None or len(group.slots) != 1 or req_id != group.request_id:
+            return 0
+        return group.width - 1
+
+    def reject_unfittable(self, request: Request) -> None:
+        """Record a client error for a beam that can never be scheduled."""
+        group = self.groups.get(request.request_id)
+        width = group.width if group is not None else 0
+        limit = self.scheduler.max_num_running_reqs
+        self.pending_outputs.append(
+            EngineCoreOutput(
+                request_id=request.request_id,
+                new_token_ids=[],
+                finish_reason=FinishReason.ERROR,
+                error=RequestError(
+                    code="validation_error",
+                    message=(
+                        f"beam_width={width} does not fit in "
+                        f"--max-num-seqs={limit}. Raise --max-num-seqs to at "
+                        "least the beam width."
+                    ),
+                ),
+            )
+        )
+        self._forget_group(request.request_id)
+
+    def drop_finished(self, request_ids: list[str]) -> None:
+        """Drop group bookkeeping for requests the scheduler already freed.
+
+        ``finish_requests`` frees KV slots without going through
+        ``_release_slots``. Leaving the group registered leaks ``groups`` and
+        ``req_to_group`` after the client aborts.
+        """
+        group_ids: set[str] = set()
+        for req_id in request_ids:
+            group_id = self.req_to_group.get(req_id)
+            if group_id is not None:
+                group_ids.add(group_id)
+        for group_id in group_ids:
+            self._forget_group(group_id)
+        finished = set(request_ids)
+        still: list[str] = []
+        kv = self.scheduler.kv_cache_manager
+        for hold in self.pending_holds:
+            owner = hold.removesuffix("#hold") if hold.endswith("#hold") else ""
+            if owner and owner in finished:
+                kv.free_request_id(hold)
+            else:
+                still.append(hold)
+        self.pending_holds = still
+
+    def _forget_group(self, group_id: str) -> None:
+        group = self.groups.pop(group_id, None)
+        if group is None:
+            self.req_to_group.pop(group_id, None)
+            return
+        gone = set(group.slots)
+        for slot in gone:
+            self.req_to_group.pop(slot, None)
+        self.install_ids.difference_update(gone)
+        self.pending_reassigns = [
+            item for item in self.pending_reassigns if item.req_id not in gone
+        ]
 
     def _abort_into(
         self, group: BeamGroup, outputs: dict[int, list[EngineCoreOutput]]
@@ -234,73 +332,97 @@ class BeamSearchController:
         # A slot that is both overwritten and still read as a source keeps its
         # blocks under a hold id. Moving the list is not a copy, so the worker
         # never sees a chained block copy.
-        preserved: dict[str, str] = {}
         overwritten = {
             dest
-            for dest, choice in (
-                (dest_for_index[i], live[i]) for i in range(len(live))
-            )
+            for dest, choice in ((dest_for_index[i], live[i]) for i in range(len(live)))
             if dest is not None and dest != old_slots[choice.parent_index]
         }
-        for slot in overwritten:
-            if slot in sources:
-                hold = f"{slot}#hold"
-                scheduler.kv_cache_manager.move_request_blocks(slot, hold)
-                preserved[slot] = hold
+        preserved_ids = {slot for slot in overwritten if slot in sources}
+        planned: list[tuple[str, int]] = []
+        for index, choice in enumerate(live):
+            source_slot = old_slots[choice.parent_index]
+            dest_id = dest_for_index[index]
+            if not (dest_id == source_slot and source_slot not in preserved_ids):
+                planned.append((source_slot, kv_len[source_slot]))
+        if not self._forks_fit(planned):
+            logger.warning(
+                "Not enough free KV blocks to fork beam group %s; aborting the group.",
+                group.request_id,
+            )
+            self._abort_into(group, outputs)
+            return
 
+        preserved: dict[str, str] = {}
         new_slots: list[str] = []
         new_generated: list[list[int]] = []
         new_cum: list[float] = []
         created_ids: list[str] = []
-        parent = scheduler.requests[group.request_id]
-        for index, choice in enumerate(live):
-            source_slot = old_slots[choice.parent_index]
-            source_id = preserved.get(source_slot, source_slot)
-            dest_id = dest_for_index[index]
-            created = dest_id is None
-            if created:
-                if not self._has_room(group):
-                    for extra in created_ids:
-                        self._drop_slot(extra, RequestStatus.FINISHED_ABORTED)
-                    self.pending_holds.extend(preserved.values())
-                    self._abort_into(group, outputs)
-                    return
-                dest = self._new_child(parent, group)
-                dest_id = dest.request_id
-                created_ids.append(dest_id)
-                scheduler.requests[dest_id] = dest
-                scheduler.running.append(dest)
-                self.install_ids.add(dest_id)
-                self.req_to_group[dest_id] = group.request_id
-            else:
-                dest = scheduler.requests[dest_id]
-            assert dest_id is not None
-            if not (dest_id == source_slot and source_slot not in preserved):
-                scheduler.kv_cache_manager.fork_beam(
-                    source_id, dest_id, kv_len[source_slot]
-                )
-            dest.replace_output_tokens(list(choice.tokens))
-            if not created:
-                self.pending_reassigns.append(
-                    BeamReassign(
-                        req_id=dest_id,
-                        token_ids=list(dest._all_token_ids),
-                        num_computed_tokens=dest.num_computed_tokens,
-                        block_ids=scheduler.kv_cache_manager.get_block_ids(dest_id),
-                    )
-                )
-            new_slots.append(dest_id)
-            new_generated.append(list(choice.tokens))
-            new_cum.append(choice.cum_logprob)
+        try:
+            for slot in preserved_ids:
+                hold = f"{slot}#hold"
+                scheduler.kv_cache_manager.move_request_blocks(slot, hold)
+                preserved[slot] = hold
 
-        self.pending_holds.extend(preserved.values())
-        kept = set(new_slots)
-        for slot in old_slots:
-            if slot not in kept:
-                self._drop_slot(slot, RequestStatus.FINISHED_ABORTED)
-        group.slots = new_slots
-        group.generated = new_generated
-        group.cum_logprobs = new_cum
+            parent = scheduler.requests[group.request_id]
+            for index, choice in enumerate(live):
+                source_slot = old_slots[choice.parent_index]
+                source_id = preserved.get(source_slot, source_slot)
+                dest_id = dest_for_index[index]
+                created = dest_id is None
+                if created:
+                    if not self._has_room(group):
+                        for extra in created_ids:
+                            self._drop_slot(extra, RequestStatus.FINISHED_ABORTED)
+                        self.pending_holds.extend(preserved.values())
+                        self._abort_into(group, outputs)
+                        return
+                    dest = self._new_child(parent, group)
+                    dest_id = dest.request_id
+                    created_ids.append(dest_id)
+                    scheduler.requests[dest_id] = dest
+                    scheduler.running.append(dest)
+                    self.install_ids.add(dest_id)
+                    self.req_to_group[dest_id] = group.request_id
+                else:
+                    dest = scheduler.requests[dest_id]
+                assert dest_id is not None
+                if not (dest_id == source_slot and source_slot not in preserved):
+                    scheduler.kv_cache_manager.fork_beam(
+                        source_id, dest_id, kv_len[source_slot]
+                    )
+                dest.replace_output_tokens(list(choice.tokens))
+                if not created:
+                    self.pending_reassigns.append(
+                        BeamReassign(
+                            req_id=dest_id,
+                            token_ids=list(dest._all_token_ids),
+                            num_computed_tokens=dest.num_computed_tokens,
+                            block_ids=scheduler.kv_cache_manager.get_block_ids(dest_id),
+                        )
+                    )
+                new_slots.append(dest_id)
+                new_generated.append(list(choice.tokens))
+                new_cum.append(choice.cum_logprob)
+
+            self.pending_holds.extend(preserved.values())
+            kept = set(new_slots)
+            for slot in old_slots:
+                if slot not in kept:
+                    self._drop_slot(slot, RequestStatus.FINISHED_ABORTED)
+            group.slots = new_slots
+            group.generated = new_generated
+            group.cum_logprobs = new_cum
+        except ValueError:
+            logger.exception(
+                "Beam group %s ran out of KV blocks while forking; aborting it.",
+                group.request_id,
+            )
+            for extra in created_ids:
+                self._drop_slot(extra, RequestStatus.FINISHED_ABORTED)
+            for hold in preserved.values():
+                scheduler.kv_cache_manager.free_request_id(hold)
+            if group.request_id in self.groups:
+                self._abort_into(group, outputs)
 
     def _emit_and_release(
         self, group: BeamGroup, outputs: dict[int, list[EngineCoreOutput]]
@@ -309,16 +431,22 @@ class BeamSearchController:
         best = ranked[: group.num_return]
         tokens: list[int] = []
         reason = FinishReason.LENGTH
+        # EOS is already removed from the token list. The detokenizer drops the
+        # last id on STOP, which would then be a content token.
+        stop_token_omitted = False
         if best:
             hyp = best[0]
             tokens = list(hyp.tokens)
             if tokens and tokens[-1] in group.eos_token_ids and not group.include_stop:
                 tokens = tokens[:-1]
+                stop_token_omitted = True
             reason = (
                 FinishReason.STOP
                 if hyp.finish_reason == "stop"
                 else FinishReason.LENGTH
             )
+            if reason != FinishReason.STOP:
+                stop_token_omitted = False
         status = (
             RequestStatus.FINISHED_STOPPED
             if reason == FinishReason.STOP
@@ -329,6 +457,7 @@ class BeamSearchController:
                 request_id=group.request_id,
                 new_token_ids=tokens,
                 finish_reason=reason,
+                stop_token_omitted=stop_token_omitted,
             )
         )
         self._release_slots(group, status, emit=False)
@@ -352,6 +481,9 @@ class BeamSearchController:
             self.req_to_group.pop(slot, None)
         self.groups.pop(group.request_id, None)
         self.install_ids.difference_update(ids)
+        self.pending_reassigns = [
+            item for item in self.pending_reassigns if item.req_id not in id_set
+        ]
         if emit:
             return
 
@@ -377,6 +509,14 @@ class BeamSearchController:
     def _has_room(self, group: BeamGroup) -> bool:
         running = len(self.scheduler.running)
         return running < self.scheduler.max_num_running_reqs
+
+    def _forks_fit(self, forks: list[tuple[str, int]]) -> bool:
+        if not forks:
+            return True
+        can = getattr(self.scheduler.kv_cache_manager, "can_fork_beams", None)
+        if can is None:
+            return True
+        return can(forks)
 
     def _new_child(self, parent: Request, group: BeamGroup) -> Request:
         group.next_child += 1

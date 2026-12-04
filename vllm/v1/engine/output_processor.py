@@ -52,6 +52,17 @@ if TYPE_CHECKING:
 EMPTY_CPU_TENSOR = torch.empty(0, device="cpu")
 
 
+def detokenizer_stop_terminated(
+    finish_reason: FinishReason | None, stop_token_omitted: bool
+) -> bool:
+    """Whether the detokenizer should drop the last token as a stop token.
+
+    Engine beam search removes EOS before the output is sent. The last id is
+    then a content token and must be decoded.
+    """
+    return finish_reason == FinishReason.STOP and not stop_token_omitted
+
+
 class RequestOutputCollector:
     """Collects streamed RequestOutputs per individual request,
     for hand-off to the consuming asyncio generate task.
@@ -859,7 +870,10 @@ class OutputProcessor:
                 # 2) Detokenize the token ids into text and perform stop checks.
                 num_prev_tokens = req_state.detokenizer.num_output_tokens()
                 stop_string = req_state.detokenizer.update(
-                    new_token_ids, finish_reason == FinishReason.STOP
+                    new_token_ids,
+                    detokenizer_stop_terminated(
+                        finish_reason, engine_core_output.stop_token_omitted
+                    ),
                 )
                 if stop_string:
                     finish_reason = FinishReason.STOP

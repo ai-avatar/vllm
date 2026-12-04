@@ -76,4 +76,17 @@ def test_engine_beam_matches_frontend_and_greedy_is_unchanged(vllm_runner):
             ),
         )
     assert list(engine_greedy[0].outputs[0].token_ids) == greedy_tokens
-    assert list(engine_beam[0].outputs[0].token_ids) == frontend_tokens
+    engine_tokens = list(engine_beam[0].outputs[0].token_ids)
+    if engine_tokens != frontend_tokens:
+        limit = min(len(engine_tokens), len(frontend_tokens))
+        mismatch = next(
+            (i for i in range(limit) if engine_tokens[i] != frontend_tokens[i]),
+            limit,
+        )
+        raise AssertionError(
+            "engine beam tokens diverged from the frontend reference at "
+            f"index {mismatch}: engine={engine_tokens} "
+            f"frontend={frontend_tokens}. A mismatch on the first forked "
+            "beam means last_sampled_tokens still holds the slot's argmax "
+            "from _apply_beam_reassigns."
+        )

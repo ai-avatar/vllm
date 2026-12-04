@@ -956,9 +956,8 @@ class Scheduler(SchedulerInterface):
                     else:
                         preempted_req = self._preempt_candidates()[-1]
 
-                    if (
-                        self.beam_controller is not None
-                        and self.beam_controller.owns(preempted_req.request_id)
+                    if self.beam_controller is not None and self.beam_controller.owns(
+                        preempted_req.request_id
                     ):
                         # Re-prefilling one beam would desync the group. Drop
                         # the group instead of recomputing it.
@@ -1153,10 +1152,16 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            # Slots a beam parent will use for siblings that are not running yet.
+            beam_slots_reserved = 0
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
-                num_running = len(self.running) + self.num_waiting_for_streaming_input
+                num_running = (
+                    len(self.running)
+                    + self.num_waiting_for_streaming_input
+                    + beam_slots_reserved
+                )
                 loads_only = (
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
@@ -1188,6 +1193,22 @@ class Scheduler(SchedulerInterface):
                 if not ready_to_schedule:
                     skip_request(request_queue)
                     continue
+
+                if self.beam_controller is not None:
+                    decision = self.beam_controller.admission(
+                        request.request_id, num_running
+                    )
+                    if decision == "reject":
+                        request = request_queue.pop_request()
+                        self.deferred_waiting.discard(request)
+                        self.beam_controller.reject_unfittable(request)
+                        request.status = RequestStatus.FINISHED_ERROR
+                        self._free_request(request)
+                        continue
+                    if decision == "wait":
+                        # beam_width fits in --max-num-seqs, but not right now.
+                        skip_request(request_queue)
+                        continue
 
                 if request.num_stale_output_tokens and not request.drop_stale_output:
                     # Deliverable stale output still in flight: resuming now
@@ -1683,6 +1704,10 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.pop_request()
                 self.deferred_waiting.discard(request)
                 self.running.append(request)
+                if self.beam_controller is not None:
+                    beam_slots_reserved += self.beam_controller.reserved_child_slots(
+                        request.request_id
+                    )
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
@@ -1965,9 +1990,7 @@ class Scheduler(SchedulerInterface):
         if self.beam_controller is None:
             return self.running
         non_beam = [
-            req
-            for req in self.running
-            if not self.beam_controller.owns(req.request_id)
+            req for req in self.running if not self.beam_controller.owns(req.request_id)
         ]
         return non_beam or self.running
 
@@ -3478,6 +3501,11 @@ class Scheduler(SchedulerInterface):
             self._free_request(request, delay_free_blocks=delay_free_blocks)
             if delay_free_blocks:
                 self._aborted_kv_loads.add(request.request_id)
+
+        if self.beam_controller is not None:
+            # KV slots are already freed. Drop the group so abort does not
+            # leave groups and req_to_group registered.
+            self.beam_controller.drop_finished(list(request_ids))
 
         return valid_requests
 

@@ -2295,11 +2295,12 @@ class EngineArgs:
         return config
 
     def _apply_engine_beam_defaults(self) -> None:
-        """Engine beam search needs a sync step and processed logprobs.
+        """Engine beam search scores processed logprobs.
 
-        Selection reads the logprobs of step t before scheduling t+1, so async
-        scheduling is forced off. Scores are taken after logits processors and
-        penalties, which is ``processed_logprobs``.
+        Beam rows are not given async-scheduling placeholders: the next token
+        is chosen from this step's logprobs, so that row waits until selection
+        runs. Other requests on the engine still overlap. Scores are taken
+        after logits processors and penalties (``processed_logprobs``).
         """
         if self.beam_search_impl not in ("frontend", "engine"):
             raise ValueError(
@@ -2308,12 +2309,6 @@ class EngineArgs:
             )
         if self.beam_search_impl != "engine":
             return
-        if self.async_scheduling is None or self.async_scheduling:
-            logger.warning(
-                "Engine beam search forces --no-async-scheduling so a step's "
-                "logprobs are available before the next step is scheduled."
-            )
-            self.async_scheduling = False
         if self.logprobs_mode in (None, "raw_logprobs"):
             logger.warning(
                 "Engine beam search scores processed logprobs (after logits "

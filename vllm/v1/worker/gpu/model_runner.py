@@ -206,6 +206,25 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 logger = init_logger(__name__)
 
 
+def assign_last_sampled_tokens(
+    last_sampled_tokens: torch.Tensor,
+    slots: list[int],
+    last_tokens: list[int],
+) -> None:
+    """Write the beam-selected token into the decode input buffer.
+
+    ``combine_sampled_and_draft_tokens`` copies ``last_sampled_tokens[slot]``
+    into the next input id. After a fork that buffer still holds the slot's
+    previous argmax unless it is overwritten with the selected token.
+    """
+    if not slots:
+        return
+    device = last_sampled_tokens.device
+    last_sampled_tokens[torch.tensor(slots, dtype=torch.int64, device=device), 0] = (
+        torch.tensor(last_tokens, dtype=torch.int64, device=device)
+    )
+
+
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
@@ -1384,6 +1403,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         from vllm.v1.worker.gpu.sample.penalties import bincount
 
         penalty_slots: list[int] = []
+        last_tokens: list[int] = []
         seq_lens: list[int] = []
         prompt_lens: list[int] = []
         for reassign in reassigns:
@@ -1410,9 +1430,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.sampler is not None:
                 for processor in self.sampler.logits_processors:
                     processor.on_slot_reassigned(req_index)
+            # Decode rows read this buffer, not all_token_ids. Leaving the
+            # slot's previous argmax here makes the next step condition on
+            # the wrong token (whisper-tiny first diverges at step 3).
+            last_tokens.append(int(token_ids[-1]))
 
         if not penalty_slots:
             return
+        assign_last_sampled_tokens(
+            self.req_states.last_sampled_tokens, penalty_slots, last_tokens
+        )
         self.req_states.prefill_len.copy_to_uva()
         self.req_states.apply_staged_writes()
         if self.sampler is not None and self.is_last_pp_rank:
@@ -1422,9 +1449,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # full-sequence lengths after prefill_len is restored below.
             prefill_for_counts = self.req_states.prefill_len.gpu.clone()
             bincount(
-                async_tensor_h2d(
-                    penalty_slots, dtype=torch.int64, device=self.device
-                ),
+                async_tensor_h2d(penalty_slots, dtype=torch.int64, device=self.device),
                 self.req_states.all_token_ids.gpu,
                 self.req_states.prompt_len.gpu,
                 prefill_for_counts,

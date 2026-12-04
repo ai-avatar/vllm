@@ -3,7 +3,7 @@
 """V2 logits processor for Whisper timestamp tokens.
 
 Enable it with ``--logits-processors
-vllm.model_executor.models.whisper_logits.WhisperTimestampLogitsProcessor``
+vllm.model_executor.models.whisper_logits:WhisperTimestampLogitsProcessor``
 and pass the token ids in ``SamplingParams.extra_args``:
 
 * ``whisper_timestamp_begin``: id of ``<|0.00|>`` (defaults to
@@ -21,7 +21,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from vllm.model_executor.models.whisper_timestamp import (
-    apply_whisper_timestamp_logits,
+    apply_whisper_timestamp_logits_batch,
 )
 from vllm.v1.worker.gpu.sample.logits_processor.interface import (
     LogitsProcessor,
@@ -78,9 +78,7 @@ class WhisperTimestampLogitsProcessor(LogitsProcessor):
             "no_timestamps_token_id": no_timestamps,
             "eos_token_id": int(extra[_EOS]),
             "max_initial_timestamp_index": (
-                None
-                if extra.get(_MAX_INITIAL) is None
-                else int(extra[_MAX_INITIAL])
+                None if extra.get(_MAX_INITIAL) is None else int(extra[_MAX_INITIAL])
             ),
         }
         return True
@@ -88,27 +86,52 @@ class WhisperTimestampLogitsProcessor(LogitsProcessor):
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
         import torch
 
-        active = False
-        for slot in ctx.idx_mapping_np:
-            if self._cfg[int(slot)] is not None:
-                active = True
-                break
-        if not active:
+        n = len(ctx.idx_mapping_np)
+        if n == 0:
             return logits
-
-        prompt_len_np = self.req_states.prompt_len.np
-        token_rows = self.req_states.all_token_ids.gpu
-        for row, slot in enumerate(ctx.idx_mapping_np):
+        active_l: list[bool] = []
+        begin_l: list[int] = []
+        no_ts_l: list[int] = []
+        eos_l: list[int] = []
+        cap_l: list[int] = []
+        any_active = False
+        for slot in ctx.idx_mapping_np:
             cfg = self._cfg[int(slot)]
             if cfg is None:
+                active_l.append(False)
+                begin_l.append(0)
+                no_ts_l.append(0)
+                eos_l.append(0)
+                cap_l.append(-1)
                 continue
-            prompt_len = int(prompt_len_np[int(slot)])
-            total_len = int(ctx.seq_lens_upper_bound_np[row])
-            generated = token_rows[int(slot), prompt_len:total_len].tolist()
-            row_logits = logits[row].tolist()
-            masked = apply_whisper_timestamp_logits(generated, row_logits, **cfg)
-            logits[row] = torch.tensor(masked, dtype=logits.dtype, device=logits.device)
-        return logits
+            any_active = True
+            active_l.append(True)
+            begin_l.append(int(cfg["timestamp_begin"]))
+            no_ts_l.append(int(cfg["no_timestamps_token_id"]))
+            eos_l.append(int(cfg["eos_token_id"]))
+            cap = cfg["max_initial_timestamp_index"]
+            cap_l.append(-1 if cap is None else int(cap))
+        if not any_active:
+            return logits
+
+        device = logits.device
+        slots = torch.tensor(ctx.idx_mapping_np, dtype=torch.long, device=device)
+        prompt_lens = self.req_states.prompt_len.gpu[slots].to(dtype=torch.long)
+        seq_lens = torch.tensor(
+            ctx.seq_lens_upper_bound_np, dtype=torch.long, device=device
+        )
+        token_ids = self.req_states.all_token_ids.gpu[slots]
+        return apply_whisper_timestamp_logits_batch(
+            token_ids,
+            logits,
+            prompt_lens,
+            seq_lens,
+            torch.tensor(begin_l, dtype=torch.long, device=device),
+            torch.tensor(no_ts_l, dtype=torch.long, device=device),
+            torch.tensor(eos_l, dtype=torch.long, device=device),
+            torch.tensor(cap_l, dtype=torch.long, device=device),
+            torch.tensor(active_l, dtype=torch.bool, device=device),
+        )
 
 
 def _require_int(extra: dict[str, Any], key: str) -> None:

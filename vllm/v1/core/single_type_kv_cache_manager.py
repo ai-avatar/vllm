@@ -781,6 +781,12 @@ class SingleTypeKVCacheManager(ABC):
             self.free(dst_id)
         src_blocks = self.req_to_blocks.get(src_id, [])
         n_full = num_tokens // self.block_size
+        # Fail before touching source refs. A raise after ``touch`` would leak
+        # refcounts and, if it escaped the scheduler, kill the engine.
+        if self.copies_for_fork(src_id, num_tokens) and (
+            self.block_pool.get_num_free_blocks() < 1
+        ):
+            raise ValueError("Cannot get 1 free blocks from the pool")
         forked: list[KVCacheBlock] = []
         for block in src_blocks[:n_full]:
             if not block.is_null:
@@ -799,6 +805,17 @@ class SingleTypeKVCacheManager(ABC):
             forked.append(copied)
         self.req_to_blocks[dst_id] = forked
         self.num_cached_block[dst_id] = n_full
+
+    def copies_for_fork(self, src_id: str, num_tokens: int) -> int:
+        """How many new blocks a fork of ``src_id`` allocates.
+
+        Full blocks are shared. Only a partial tail needs a free block.
+        """
+        src_blocks = self.req_to_blocks.get(src_id, [])
+        n_full = num_tokens // self.block_size
+        if num_tokens % self.block_size and n_full < len(src_blocks):
+            return 1
+        return 0
 
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache blocks that are only retained once the request is freed."""
@@ -2933,6 +2950,10 @@ class MambaManager(SingleTypeKVCacheManager):
 
 class CrossAttentionManager(SingleTypeKVCacheManager):
     """Manager for cross-attention KV cache in encoder-decoder models."""
+
+    def copies_for_fork(self, src_id: str, num_tokens: int) -> int:
+        # The encoder table is aliased, not copied.
+        return 0
 
     @classmethod
     def max_allocated_blocks_per_request(

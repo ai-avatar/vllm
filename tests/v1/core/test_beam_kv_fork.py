@@ -143,6 +143,29 @@ def test_fork_onto_an_existing_dest_frees_the_old_table():
     assert pool.get_num_free_blocks() == 47
 
 
+def test_fork_raises_before_touching_blocks_when_the_pool_is_empty():
+    pool, manager = _pool_and_manager(FullAttentionManager, num_gpu_blocks=4)
+    manager.allocate_new_blocks("src", num_tokens=9, num_tokens_main_model=9)
+    assert pool.get_num_free_blocks() == 0
+    src = list(manager.req_to_blocks["src"])
+    refs = [block.ref_cnt for block in src]
+    with pytest.raises(ValueError, match="free blocks"):
+        manager.fork_block_table("src", "dst", 9)
+    assert "dst" not in manager.req_to_blocks
+    assert [block.ref_cnt for block in src] == refs
+    assert pool.get_num_free_blocks() == 0
+
+
+def test_aligned_fork_needs_no_new_block_and_cross_attention_never_does():
+    _pool, full = _pool_and_manager(FullAttentionManager)
+    full.allocate_new_blocks("src", num_tokens=8, num_tokens_main_model=8)
+    assert full.copies_for_fork("src", 8) == 0
+    assert full.copies_for_fork("src", 7) == 1
+    _pool, cross = _pool_and_manager(CrossAttentionManager)
+    cross.allocate_new_blocks("src", num_tokens=10, num_tokens_main_model=10)
+    assert cross.copies_for_fork("src", 10) == 0
+
+
 def test_random_forks_return_every_block():
     pool, manager = _pool_and_manager(FullAttentionManager, num_gpu_blocks=64)
     rng = random.Random(1)

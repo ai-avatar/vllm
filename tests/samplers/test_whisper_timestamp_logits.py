@@ -4,6 +4,8 @@
 
 import math
 
+import pytest
+
 from vllm.model_executor.models.whisper_timestamp import (
     apply_whisper_timestamp_logits,
 )
@@ -88,6 +90,129 @@ def test_timestamp_mass_forces_a_timestamp():
     scores = _apply([TS0, TS0, 1], logits, detect_timestamp_from_logprob=True)
     assert all(math.isinf(scores[i]) for i in range(TS0))
     assert any(math.isfinite(scores[i]) for i in range(TS0, VOCAB))
+
+
+def test_prompt_timestamp_is_not_opened_again():
+    # The decoder prompt already ends in <|0.00|>. The next token is text.
+    scores = _apply([], prompt_last_token=TS0)
+    assert all(math.isinf(scores[i]) for i in range(TS0, VOCAB))
+    assert math.isfinite(scores[1])
+    assert math.isfinite(scores[EOS])
+
+
+def test_prompt_timestamp_is_the_monotonic_floor():
+    scores = _apply([1], prompt_last_token=TS0)
+    assert math.isinf(scores[TS0])
+    assert math.isfinite(scores[TS0 + 1])
+
+
+def test_tensor_mask_matches_python_rules():
+    import torch
+
+    from vllm.model_executor.models.whisper_timestamp import (
+        apply_whisper_timestamp_logits_batch,
+    )
+
+    cases = [
+        ([], None, False),
+        ([], TS0, False),
+        ([TS0], None, False),
+        ([1, TS0], None, False),
+        ([TS0, TS0], None, False),
+        ([TS0 + 2, TS0 + 2, 1], None, False),
+        ([1], TS0, False),
+        ([TS0, TS0, 1], None, True),
+    ]
+    for generated, prompt_last, detect in cases:
+        prompt = [1, 2]
+        if prompt_last is not None:
+            prompt.append(prompt_last)
+        seq = prompt + generated
+        width = len(seq) + 2
+        row = seq + [0] * (width - len(seq))
+        logits = torch.tensor([_row()], dtype=torch.float32)
+        masked = apply_whisper_timestamp_logits_batch(
+            torch.tensor([row], dtype=torch.long),
+            logits,
+            torch.tensor([len(prompt)]),
+            torch.tensor([len(seq)]),
+            torch.tensor([TS0]),
+            torch.tensor([NO_TS]),
+            torch.tensor([EOS]),
+            torch.tensor([-1]),
+            torch.tensor([True]),
+            detect_timestamp_from_logprob=detect,
+        )
+        pure = apply_whisper_timestamp_logits(
+            generated,
+            _row(),
+            timestamp_begin=TS0,
+            no_timestamps_token_id=NO_TS,
+            eos_token_id=EOS,
+            detect_timestamp_from_logprob=detect,
+            prompt_last_token=prompt_last,
+        )
+        got = masked[0].tolist()
+        assert [math.isfinite(v) for v in got] == [math.isfinite(v) for v in pure], (
+            generated,
+            prompt_last,
+            detect,
+        )
+        for got_i, pure_i in zip(got, pure):
+            if math.isfinite(got_i):
+                assert got_i == pytest.approx(pure_i)
+
+
+def test_processor_uses_the_prompt_timestamp_and_leaves_other_rows():
+    import numpy as np
+    import torch
+
+    from vllm.model_executor.models.whisper_logits import (
+        WhisperTimestampLogitsProcessor,
+    )
+    from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
+
+    prompt = [1, 2, TS0]
+    width = 6
+    row = prompt + [0] * (width - len(prompt))
+    tokens = torch.tensor([row, row], dtype=torch.long)
+
+    class _Buf:
+        def __init__(self, tensor: torch.Tensor) -> None:
+            self.gpu = tensor
+
+    proc = WhisperTimestampLogitsProcessor.__new__(WhisperTimestampLogitsProcessor)
+    proc._cfg = [
+        {
+            "timestamp_begin": TS0,
+            "no_timestamps_token_id": NO_TS,
+            "eos_token_id": EOS,
+            "max_initial_timestamp_index": None,
+        },
+        None,
+    ]
+    proc.req_states = type(
+        "S",
+        (),
+        {
+            "prompt_len": _Buf(torch.tensor([len(prompt), len(prompt)])),
+            "all_token_ids": _Buf(tokens),
+        },
+    )()
+    logits = torch.tensor([_row(), _row()], dtype=torch.float32)
+    ctx = LogitsContext(
+        expanded_idx_mapping=torch.tensor([0, 1]),
+        idx_mapping=torch.tensor([0, 1]),
+        idx_mapping_np=np.array([0, 1]),
+        expanded_local_pos=torch.zeros(2, dtype=torch.long),
+        input_ids=torch.zeros(2, dtype=torch.long),
+        pos=torch.zeros(2, dtype=torch.long),
+        seq_lens_upper_bound_np=np.array([len(prompt), len(prompt)]),
+    )
+    out = proc.apply(logits.clone(), ctx)
+    assert torch.equal(out[1], logits[1])
+    assert all(math.isinf(out[0, i].item()) for i in range(TS0, VOCAB))
+    assert math.isfinite(out[0, 1].item())
 
 
 def test_timestamp_mass_can_be_disabled():

@@ -717,6 +717,21 @@ class KVCacheManager:
             if src_id in manager.req_to_blocks or dst_id in manager.req_to_blocks:
                 manager.move_request_blocks(src_id, dst_id)
 
+    def can_fork_beams(self, forks: list[tuple[str, int]]) -> bool:
+        """True when every partial-block copy in ``forks`` has a free block.
+
+        ``forks`` is ``(source request id, num tokens with KV)``. Cross-attention
+        groups alias the encoder table and do not allocate.
+        """
+        for manager in self.coordinator.single_type_managers:
+            needed = sum(
+                manager.copies_for_fork(src_id, num_tokens)
+                for src_id, num_tokens in forks
+            )
+            if needed > manager.block_pool.get_num_free_blocks():
+                return False
+        return True
+
     def fork_beam(self, src_id: str, dst_id: str, num_tokens: int) -> None:
         """Fork decoder KV and share cross-attention KV from ``src_id``.
 

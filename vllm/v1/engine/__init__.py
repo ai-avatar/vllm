@@ -338,6 +338,11 @@ class EngineCoreOutput(
 
     aux_objects: list[tuple[str, int, int]] | None = None
 
+    # Engine beam search already removed the stop token from new_token_ids.
+    # The detokenizer must still decode the last content token. Appended last
+    # so array_like positional serialization stays compatible.
+    stop_token_omitted: bool = False
+
     @property
     def finished(self) -> bool:
         return self.finish_reason is not None

@@ -18,11 +18,20 @@ The same switch is the environment variable `VLLM_BEAM_SEARCH_IMPL=engine`.
 The default for both is `frontend`.
 
 `--max-num-seqs` has to hold `beam_width` sequences per concurrent request.
-`--max-logprobs` has to be at least `2 * beam_width` (the default of 20 covers
-beam width 10). Turning the flag on also forces `--no-async-scheduling` and
-scores beams with processed logprobs, so repetition penalties and logits
-processors are part of the ranking. Returned logprobs for every request on
-that engine use processed logprobs.
+A request whose beam is wider than `--max-num-seqs` is rejected before it
+runs. A request that fits, but not while other sequences occupy the slots,
+stays queued until `beam_width` rows are free. `--max-logprobs` has to be at
+least `2 * beam_width` (the default of 20 covers beam width 10). Scores are
+processed logprobs, so repetition penalties and logits processors are part of
+the ranking. Returned logprobs for every request on that engine use processed
+logprobs.
+
+Async scheduling stays on. A beam row is not given a placeholder token: the
+next token does not exist until this step's logprobs have been selected, and
+scheduling it earlier would feed the slot's previous sample into the model.
+Greedy and other non-beam requests on the same engine still overlap
+scheduling with GPU work. `--no-async-scheduling` is not required. Turning it
+on would apply to every request on that engine, including greedy ones.
 
 A transcription or translation request with `use_beam_search: true` then
 makes one `generate` call. `n` is the beam width. The search uses CTranslate2
@@ -52,10 +61,14 @@ on the request:
 ```bash
 vllm serve openai/whisper-large-v3 \
   --beam-search-impl engine \
-  --logits-processors vllm.model_executor.models.whisper_logits.WhisperTimestampLogitsProcessor
+  --logits-processors vllm.model_executor.models.whisper_logits:WhisperTimestampLogitsProcessor
 ```
+
+The argument is `module:Type`. A dotted path is rejected.
 
 `SamplingParams.extra_args` then needs `whisper_no_timestamps_token_id` and
 `whisper_eos_token_id`. Optional keys are `whisper_timestamp_begin` (defaults
 to the no-timestamps id plus one) and `whisper_max_initial_timestamp_index`.
-Requests that omit the keys are left unchanged.
+Requests that omit the keys are left unchanged. If the decoder prompt already
+ends in a timestamp such as `<|0.00|>`, that token is the opening timestamp
+and the first generated token is text, not a second opening timestamp.
