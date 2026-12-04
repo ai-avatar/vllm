@@ -618,6 +618,55 @@ class AsyncLLM(EngineClient):
         if self.log_requests:
             logger.info("Added request %s.", request.request_id)
 
+    async def add_requests(
+        self,
+        items: list[tuple[str, PromptType | EngineInput, SamplingParams]],
+        *,
+        lora_request: LoRARequest | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        priority: int = 0,
+        data_parallel_rank: int | None = None,
+        session_id: str | None = None,
+    ) -> list[RequestOutputCollector]:
+        """Add several requests so they are scheduled in one engine step.
+
+        Beam search uses this so the beams of a step share that step instead
+        of each finishing before the next ADD arrives.
+        """
+        if self.errored:
+            raise EngineDeadError()
+        supported = await self.get_supported_tasks()
+        self._run_output_handler()
+        built: list[tuple[EngineCoreRequest, RequestOutputCollector, str | None]] = []
+        for request_id, prompt, params in items:
+            request = await self.input_processor.process_inputs_async(
+                request_id,
+                prompt,
+                params,
+                supported_tasks=supported,
+                lora_request=lora_request,
+                trace_headers=trace_headers,
+                priority=priority,
+                data_parallel_rank=data_parallel_rank,
+                session_id=session_id,
+            )
+            prompt_text, _, _ = extract_prompt_components(self.model_config, prompt)
+            self.input_processor.assign_request_id(request)
+            queue = RequestOutputCollector(params.output_kind, request.request_id)
+            built.append((request, queue, prompt_text))
+
+        for request, queue, prompt_text in built:
+            self.check_admission(request_id=request.request_id)
+            self.output_processor.add_request(request, prompt_text, None, 0, queue)
+        requests = [request for request, _, _ in built]
+        add_batch = getattr(self.engine_core, "add_requests_async", None)
+        if add_batch is not None:
+            await add_batch(requests)
+        else:
+            for request in requests:
+                await self.engine_core.add_request_async(request)
+        return [queue for _, queue, _ in built]
+
     async def _add_streaming_input_request(
         self,
         request_id: str,

@@ -407,6 +407,10 @@ class EngineCoreRequestType(enum.Enum):
     EXECUTOR_FAILED = b"\x04"
     # Sentinel to wake up input_queue.get() during shutdown.
     WAKEUP = b"\x05"
+    # Several ADDs that must land in the same scheduler step. Beam search
+    # sends every beam of one step this way; separate ADDs can be stepped
+    # before the next one arrives.
+    ADD_BATCH = b"\x06"
 
 
 class ReconfigureDistributedRequest(msgspec.Struct):

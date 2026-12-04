@@ -473,14 +473,21 @@ class EncoderDecoderCacheManager(EncoderCacheManager):
         self.num_free_slots = cache_size
         self.enable_events = enable_events
         self.events: list[ECCacheEvent] = []
-        self.allocated: list[str] = []
-        self.to_free: list[str] = []
+        # (mm_hash, num_tokens) allocated this step and not yet resident.
+        self.allocated: list[tuple[str, int]] = []
+        # Hashes whose encoder tensor the worker may keep. Budget slots are
+        # returned when the request finishes; the tensor stays until eviction.
+        self.resident: OrderedDict[str, int] = OrderedDict()
+        self.resident_tokens = 0
+        self._budget_owners: set[str] = set()
 
     def reset(self) -> None:
         """Reset the encoder cache to its initial state."""
         self.num_free_slots = self.cache_size
         self.allocated.clear()
-        self.to_free.clear()
+        self.resident.clear()
+        self.resident_tokens = 0
+        self._budget_owners.clear()
 
     def check_and_update_cache(self, request: Request, input_id: int) -> bool:
         return False
@@ -506,9 +513,14 @@ class EncoderDecoderCacheManager(EncoderCacheManager):
         self.num_free_slots -= num_encoder_embeds
 
         mm_hash = request.mm_features[input_id].identifier
-        self.allocated.append(mm_hash)
+        self.allocated.append((mm_hash, num_encoder_embeds))
+        self._budget_owners.add(request.request_id)
 
     def free(self, request: Request) -> None:
+        # Beam children share the parent's features and never allocated budget.
+        if request.request_id not in self._budget_owners:
+            return
+        self._budget_owners.discard(request.request_id)
         for input_id in range(len(request.mm_features)):
             self.free_encoder_input(request, input_id)
 
@@ -516,14 +528,25 @@ class EncoderDecoderCacheManager(EncoderCacheManager):
         return set(range(len(request.mm_features)))
 
     def get_freed_mm_hashes(self) -> list[str]:
-        # As encoder cache is not used for enc-dec models, we can free the entries here
-        # The actual free happens in the runner, *before* the model is executed.
-        # Therefore, `freeable` acts as a buffer to free the entries only after the
-        # model is executed, mimicking the state transition of `EncoderCacheManager`.
-        to_free = self.to_free
-        self.to_free = self.allocated
-        self.allocated = []
-        return to_free
+        """Keep encoder tensors resident and return only the ones that no longer fit.
+
+        The scheduler still schedules the encoder input, so cross-attention KV
+        is written. The worker skips the encoder forward when the tensor is
+        already cached. Budget slots are independent and come back in ``free``.
+        """
+        for mm_hash, num_tokens in self.allocated:
+            if mm_hash in self.resident:
+                self.resident.move_to_end(mm_hash)
+                continue
+            self.resident[mm_hash] = num_tokens
+            self.resident_tokens += num_tokens
+        self.allocated.clear()
+        evicted: list[str] = []
+        while self.resident and self.resident_tokens > self.cache_size:
+            old_hash, old_tokens = self.resident.popitem(last=False)
+            self.resident_tokens -= old_tokens
+            evicted.append(old_hash)
+        return evicted
 
     def free_encoder_input(self, request: Request, input_id: int) -> None:
         num_encoder_embeds = request.get_num_encoder_embeds(input_id)

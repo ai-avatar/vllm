@@ -203,6 +203,7 @@ class _OfflineServing(BeamSearchOfflineMixin):
         structured_output_backend: StructuredOutputBackend | None,
         structured_output_key: tuple[Any, ...] | None,
         structured_output_bitmask: torch.Tensor | None,
+        **_kwargs: Any,
     ) -> bool:
         assert base_sampling_params.watermarking is False
         return True
