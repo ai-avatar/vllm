@@ -701,6 +701,36 @@ class KVCacheManager:
         """
         self.coordinator.free(request)
 
+    def free_request_id(self, request_id: str) -> None:
+        """Free blocks tracked under ``request_id`` without a Request object.
+
+        Beam search parks a slot's blocks under a temporary id while other
+        beams fork from them, then frees that id.
+        """
+        for manager in self.coordinator.single_type_managers:
+            if request_id in manager.req_to_blocks:
+                manager.free(request_id)
+
+    def move_request_blocks(self, src_id: str, dst_id: str) -> None:
+        """Move every group's block list from ``src_id`` to ``dst_id``."""
+        for manager in self.coordinator.single_type_managers:
+            if src_id in manager.req_to_blocks or dst_id in manager.req_to_blocks:
+                manager.move_request_blocks(src_id, dst_id)
+
+    def fork_beam(self, src_id: str, dst_id: str, num_tokens: int) -> None:
+        """Fork decoder KV and share cross-attention KV from ``src_id``.
+
+        Decoder groups share every full block and copy the partial tail.
+        Cross-attention groups alias the whole encoder table.
+        """
+        from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager
+
+        for manager in self.coordinator.single_type_managers:
+            if isinstance(manager, CrossAttentionManager):
+                manager.share_block_table(src_id, dst_id)
+            else:
+                manager.fork_block_table(src_id, dst_id, num_tokens)
+
     def remove_skipped_blocks(
         self,
         request_id: str,

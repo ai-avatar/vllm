@@ -291,6 +291,21 @@ class Request:
             block_hashes=block_hashes,
         )
 
+    def replace_output_tokens(self, tokens: list[int]) -> None:
+        """Replace generated tokens. The last one is not computed yet.
+
+        Beam search calls this when a slot takes a new parent. KV for every
+        token except the last is already in the cache.
+        """
+        del self._all_token_ids[self.num_prompt_tokens :]
+        self._all_token_ids.extend(tokens)
+        self._output_token_ids.clear()
+        self._output_token_ids.extend(tokens)
+        self.num_computed_tokens = self.num_prompt_tokens + max(len(tokens) - 1, 0)
+        self.num_in_flight_tokens = 0
+        self.num_output_placeholders = 0
+        self.num_output_placeholder_steps = 0
+
     def append_output_token_ids(
         self,
         token_ids: int | list[int],

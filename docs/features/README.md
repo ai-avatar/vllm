@@ -1,5 +1,9 @@
 # Features
 
+## Beam search
+
+- [Engine beam search](engine_beam_search.md) runs Whisper beams in the scheduler. The default stays the client loop.
+
 ## KV Cache Offloading
 
 - [UMBPStoreConnector](umbp_store_connector_usage.md)

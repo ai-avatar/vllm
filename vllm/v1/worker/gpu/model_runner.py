@@ -1370,7 +1370,74 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.sampler is not None:
                 self.sampler.apply_staged_writes()
 
+    def _apply_beam_reassigns(self, reassigns: list) -> None:
+        """Point a beam slot at its new token row and forked block table.
+
+        The block ids are the table from fork time. ``update_requests`` then
+        appends only the blocks allocated for this step, so a block is not
+        recorded twice. ``prefill_len`` stays at the original prompt so later
+        steps remain decode-graph eligible; penalties are recounted with a
+        temporary end at the full sequence.
+        """
+        if not reassigns:
+            return
+        from vllm.v1.worker.gpu.sample.penalties import bincount
+
+        penalty_slots: list[int] = []
+        seq_lens: list[int] = []
+        prompt_lens: list[int] = []
+        for reassign in reassigns:
+            req_index = self.req_states.req_id_to_index.get(reassign.req_id)
+            if req_index is None:
+                continue
+            token_ids = reassign.token_ids
+            self.req_states.all_token_ids.stage_write(req_index, 0, token_ids)
+            self.req_states.total_len.stage_write_elem(req_index, len(token_ids))
+            self.req_states.num_computed_tokens.stage_write_elem(
+                req_index, reassign.num_computed_tokens
+            )
+            self.req_states.num_computed_tokens_np[req_index] = (
+                reassign.num_computed_tokens
+            )
+            self.block_tables.append_block_ids(
+                req_index, reassign.block_ids, overwrite=True
+            )
+            prompt_len = int(self.req_states.prompt_len.np[req_index])
+            self.req_states.prefill_len.np[req_index] = len(token_ids)
+            penalty_slots.append(req_index)
+            seq_lens.append(len(token_ids))
+            prompt_lens.append(prompt_len)
+            if self.sampler is not None:
+                for processor in self.sampler.logits_processors:
+                    processor.on_slot_reassigned(req_index)
+
+        if not penalty_slots:
+            return
+        self.req_states.prefill_len.copy_to_uva()
+        self.req_states.apply_staged_writes()
+        if self.sampler is not None and self.is_last_pp_rank:
+            counts = self.sampler.penalties_state.output_bin_counts
+            mask = self.sampler.penalties_state.prompt_bin_mask
+            # The kernel reads this asynchronously. A snapshot keeps the
+            # full-sequence lengths after prefill_len is restored below.
+            prefill_for_counts = self.req_states.prefill_len.gpu.clone()
+            bincount(
+                async_tensor_h2d(
+                    penalty_slots, dtype=torch.int64, device=self.device
+                ),
+                self.req_states.all_token_ids.gpu,
+                self.req_states.prompt_len.gpu,
+                prefill_for_counts,
+                mask,
+                counts,
+                max(seq_lens),
+            )
+        for req_index, prompt_len in zip(penalty_slots, prompt_lens):
+            self.req_states.prefill_len.np[req_index] = prompt_len
+        self.req_states.prefill_len.copy_to_uva()
+
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        self._apply_beam_reassigns(scheduler_output.beam_reassigns)
         # Add new blocks and update num_computed_tokens for the existing requests.
         reqs = scheduler_output.scheduled_cached_reqs
         num_computed_tokens_np = self.req_states.num_computed_tokens_np

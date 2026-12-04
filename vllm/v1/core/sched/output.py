@@ -242,6 +242,21 @@ class KVConnectorBlockState:
 
 
 @dataclass
+class BeamReassign:
+    """Replace a running beam's tokens and block table before the next forward.
+
+    ``block_ids`` is the table at fork time, before this step allocates the
+    block for the new token. The worker overwrites with it, then appends only
+    the blocks allocated for this step.
+    """
+
+    req_id: str
+    token_ids: list[int]
+    num_computed_tokens: int
+    block_ids: tuple[list[int], ...]
+
+
+@dataclass
 class SchedulerOutput:
     # list of the requests that are scheduled for the first time.
     # We cache the request's data in each worker process, so that we don't
@@ -341,6 +356,10 @@ class SchedulerOutput:
     # when the step schedules no tokens but frees encoder cache entries.
     encoder_cache_events: "list[ECCacheEvent] | None" = None
     encoder_cache_epoch: int = 0
+
+    # Engine beam search: token and block-table replacements applied before
+    # the cached-request block append. Empty unless --beam-search-impl=engine.
+    beam_reassigns: list[BeamReassign] = field(default_factory=list)
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

@@ -10,7 +10,10 @@ you can use the [official OpenAI Python client](https://github.com/openai/openai
 
 Code example: [examples/speech_to_text/openai/openai_transcription_client.py](../../../examples/speech_to_text/openai/openai_transcription_client.py)
 
-NOTE: beam search is currently supported in the transcriptions endpoint for encoder-decoder multimodal models, e.g., whisper, but highly inefficient as work for handling the encoder/decoder cache is actively ongoing. This is an active point of ongoing optimization and will be handled properly in the very near future.
+Beam search on the transcriptions endpoint is a client loop by default: one
+request per beam, so the encoder runs on every token. Start the server with
+`--beam-search-impl engine` (or `VLLM_BEAM_SEARCH_IMPL=engine`) to keep the
+beams inside the scheduler. See [Engine beam search](../../features/engine_beam_search.md).
 
 ### API Enforced Limits
 
