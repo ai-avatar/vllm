@@ -93,9 +93,9 @@ def _reference(
 def _assert_same(result, live, finished, stop):
     assert result.stop is stop
     assert [(c.tokens, c.cum_logprob, c.parent_index) for c in result.live] == live
-    assert [
-        (h.tokens, h.cum_logprob, h.finish_reason) for h in result.finished
-    ] == [(h.tokens, h.cum_logprob, h.finish_reason) for h in finished]
+    assert [(h.tokens, h.cum_logprob, h.finish_reason) for h in result.finished] == [
+        (h.tokens, h.cum_logprob, h.finish_reason) for h in finished
+    ]
 
 
 def test_first_step_ignores_every_parent_but_the_first():
@@ -197,6 +197,200 @@ def test_length_penalty_breaks_ties_by_length():
     # penalty 0: both divide by 1, so the better joint logprob wins.
     assert rank_hypotheses([short, long], 0.0) == [short, long]
     assert beam_score(-0.3, 3, 1.0) == pytest.approx(-0.1)
+
+
+def _device_matches_cpu(rows, parents, cums, **kwargs) -> None:
+    import torch
+
+    from vllm.v1.core.sched.beam_select import (
+        BeamSelectGroupPlan,
+        BeamSelectPlan,
+        select_plan_on_device,
+    )
+
+    width = kwargs["beam_width"]
+    eos = tuple(sorted(kwargs["eos_token_ids"]))
+    slots = tuple(f"p{i}" for i in range(len(rows)))
+    plan = BeamSelectPlan(
+        (
+            BeamSelectGroupPlan(
+                request_id="group",
+                width=width,
+                generated_before=kwargs["generated_before"],
+                max_tokens=kwargs["max_tokens"],
+                patience=kwargs["patience"],
+                existing_finished=kwargs["existing_finished"],
+                ignore_eos=kwargs.get("ignore_eos", False),
+                eos_token_ids=eos,
+                slots=slots,
+                cum_logprobs=tuple(cums),
+            ),
+        )
+    )
+    cols = max(len(row) for row in rows)
+    token_ids = torch.zeros(len(rows), cols, dtype=torch.long)
+    logprobs = torch.full((len(rows), cols), float("-inf"))
+    for index, row in enumerate(rows):
+        for col, (token, score) in enumerate(row):
+            token_ids[index, col] = token
+            logprobs[index, col] = score
+    selected = select_plan_on_device(plan, token_ids, logprobs, list(slots))
+    assert selected is not None
+    step = selected.to_results()["group"].to_step(parents)
+    cpu = select_beams(rows, parents, cums, **kwargs)
+    assert step.stop is cpu.stop
+    assert [(c.tokens, c.parent_index) for c in step.live] == [
+        (c.tokens, c.parent_index) for c in cpu.live
+    ]
+    assert [c.cum_logprob for c in step.live] == pytest.approx(
+        [c.cum_logprob for c in cpu.live]
+    )
+    assert [(h.tokens, h.finish_reason) for h in step.finished] == [
+        (h.tokens, h.finish_reason) for h in cpu.finished
+    ]
+    assert [h.cum_logprob for h in step.finished] == pytest.approx(
+        [h.cum_logprob for h in cpu.finished]
+    )
+
+
+def test_device_selection_matches_cpu_on_the_hand_cases():
+    cases = [
+        (
+            [[(1, -0.1), (2, -0.5), (EOS, -1.0)], [(3, -0.01)]],
+            [[], []],
+            [0.0, 0.0],
+            dict(
+                beam_width=2,
+                eos_token_ids={EOS},
+                generated_before=0,
+                max_tokens=5,
+                patience=1.0,
+                existing_finished=0,
+            ),
+        ),
+        (
+            [[(EOS, -0.1), (4, -1.0)], [(EOS, -0.2), (5, -0.9), (6, -0.8)]],
+            [[10], [20]],
+            [0.0, 0.0],
+            dict(
+                beam_width=2,
+                eos_token_ids={EOS},
+                generated_before=1,
+                max_tokens=5,
+                patience=1.0,
+                existing_finished=0,
+            ),
+        ),
+        (
+            [[(EOS, -0.1), (5, -0.4)], [(6, -0.2), (7, -0.3)]],
+            [[10], [20]],
+            [0.0, 0.0],
+            dict(
+                beam_width=2,
+                eos_token_ids={EOS},
+                generated_before=1,
+                max_tokens=5,
+                patience=1.0,
+                existing_finished=0,
+            ),
+        ),
+        (
+            [[(1, -0.2), (2, -0.4)], [(3, -0.3), (EOS, -0.1)]],
+            [[8], [9]],
+            [-1.0, -1.0],
+            dict(
+                beam_width=2,
+                eos_token_ids={EOS},
+                generated_before=4,
+                max_tokens=5,
+                patience=5.0,
+                existing_finished=0,
+            ),
+        ),
+        (
+            [[(EOS, -0.1)], [(EOS, -0.2)]],
+            [[1], [2]],
+            [0.0, 0.0],
+            dict(
+                beam_width=2,
+                eos_token_ids={EOS},
+                generated_before=1,
+                max_tokens=5,
+                patience=math.inf,
+                existing_finished=0,
+            ),
+        ),
+        (
+            [[(1, -0.5), (1, -0.1), (2, -0.5)], [(3, -0.5), (4, -0.4)]],
+            [[8], [9]],
+            [0.0, 0.0],
+            dict(
+                beam_width=2,
+                eos_token_ids={EOS},
+                generated_before=1,
+                max_tokens=8,
+                patience=1.0,
+                existing_finished=0,
+            ),
+        ),
+    ]
+    for rows, parents, cums, kwargs in cases:
+        _device_matches_cpu(rows, parents, cums, **kwargs)
+
+
+def test_device_selection_matches_cpu_on_random_steps():
+    rng = random.Random(1)
+    for _ in range(80):
+        width = rng.randint(1, 4)
+        n_parents = 1 if rng.random() < 0.5 else width
+        generated_before = rng.randint(0, 6)
+        if generated_before == 0:
+            n_parents = 1
+        vocab = rng.randint(3, 8)
+        rows = []
+        for _parent in range(n_parents):
+            tokens = rng.sample(range(vocab), k=min(vocab, rng.randint(1, vocab)))
+            pairs = [(token, rng.uniform(-3.0, 0.0)) for token in tokens]
+            if rng.random() < 0.3 and pairs:
+                pairs.append((pairs[0][0], rng.uniform(-3.0, 0.0)))
+            if rng.random() < 0.2:
+                pairs.append((rng.randrange(vocab), float("-inf")))
+            rows.append(pairs)
+        parents = [[rng.randint(1, 5) for _ in range(generated_before)] for _ in rows]
+        cums = [rng.uniform(-2.0, 0.0) for _ in rows]
+        kwargs = dict(
+            beam_width=width,
+            eos_token_ids={EOS},
+            generated_before=generated_before,
+            max_tokens=generated_before + rng.randint(1, 4),
+            patience=rng.choice([1.0, 1.5, math.inf]),
+            existing_finished=rng.randint(0, width),
+            ignore_eos=rng.random() < 0.2,
+        )
+        _device_matches_cpu(rows, parents, cums, **kwargs)
+
+
+def test_length_penalty_one_ranking_is_unchanged_by_device_steps():
+    # The device step ranks by joint logprob. Length penalty 1 is applied
+    # once, when the search stops, by the CPU ranker.
+    rows = [[(1, -0.2), (EOS, -0.5)], [(EOS, -0.1), (2, -0.4)]]
+    parents = [[7], [8, 9]]
+    cums = [0.0, 0.0]
+    kwargs = dict(
+        beam_width=2,
+        eos_token_ids={EOS},
+        generated_before=1,
+        max_tokens=4,
+        patience=1.0,
+        existing_finished=0,
+    )
+    _device_matches_cpu(rows, parents, cums, **kwargs)
+    cpu = select_beams(rows, parents, cums, **kwargs)
+    ranked = rank_hypotheses(cpu.finished, 1.0)
+    assert [hyp.tokens for hyp in ranked]
+    assert beam_score(ranked[0].cum_logprob, len(ranked[0].tokens), 1.0) >= beam_score(
+        ranked[-1].cum_logprob, len(ranked[-1].tokens), 1.0
+    )
 
 
 def test_random_steps_match_the_reference():

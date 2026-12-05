@@ -1909,6 +1909,37 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert sampler_output is not None
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
+    def _select_scheduled_beams(
+        self, sampler_output: SamplerOutput, req_ids: list[str]
+    ):
+        plan = getattr(self, "_pending_beam_select", None)
+        self._pending_beam_select = None
+        if plan is None:
+            return None
+        logprobs = sampler_output.logprobs_tensors
+        if (
+            logprobs is None
+            or logprobs.cu_num_generated_tokens is not None
+            or logprobs.cu_num_generated_tokens_tensor is not None
+        ):
+            return None
+        from vllm.v1.core.sched.beam_select import select_plan_on_device
+
+        return select_plan_on_device(
+            plan, logprobs.logprob_token_ids, logprobs.logprobs, req_ids
+        )
+
+    def _collect_logits_processor_failures(self, req_ids: list[str]) -> dict[str, str]:
+        if self.sampler is None:
+            return {}
+        from vllm.model_executor.models.whisper_logits import (
+            collect_logits_processor_failures,
+        )
+
+        return collect_logits_processor_failures(
+            self.sampler.logits_processors, req_ids
+        )
+
     def postprocess_sampled(
         self,
         idx_mapping: torch.Tensor,  # May include -1 for masked entries
@@ -1964,6 +1995,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        self._pending_beam_select = (
+            None if dummy_run else getattr(scheduler_output, "beam_select", None)
+        )
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
@@ -2430,6 +2464,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        beam_select_gpu = self._select_scheduled_beams(
+            sampler_output, input_batch.req_ids
+        )
+        logits_processor_errors = self._collect_logits_processor_failures(
+            input_batch.req_ids
+        )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2465,6 +2505,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
             cudagraph_stats=cudagraph_stats,
+            logits_processor_errors=logits_processor_errors or None,
         )
         pending_aux_output = None
         if self.aux_output_connector is not None:
@@ -2485,6 +2526,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            beam_select_gpu=beam_select_gpu,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.

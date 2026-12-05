@@ -337,6 +337,114 @@ def test_requeue_group_restarts_from_the_prompt():
     assert sched.waiting.items[0].request_id == "parent"
 
 
+def test_fork_policy_shrink_keeps_the_best_beam():
+    controller, _sched, _parent = _controller()
+    controller.fork_policy = "shrink"
+    live = [
+        BeamChoice(tokens=[7], cum_logprob=-0.1, parent_index=0),
+        BeamChoice(tokens=[8], cum_logprob=-0.2, parent_index=0),
+    ]
+    outputs: dict[int, list] = defaultdict(list)
+    controller._install_live(controller.groups["parent"], live, outputs)
+    assert outputs == defaultdict(list) or not any(outputs.values())
+    assert controller.fork_policy_events == ["shrink"]
+    assert controller.groups["parent"].generated == [[7]]
+    assert controller.groups["parent"].slots == ["parent"]
+    assert controller.req_to_group == {"parent": "parent"}
+
+
+def test_fork_policy_error_is_not_an_empty_abort():
+    controller, sched, _parent = _controller()
+    controller.fork_policy = "error"
+    live = [
+        BeamChoice(tokens=[7], cum_logprob=-0.1, parent_index=0),
+        BeamChoice(tokens=[8], cum_logprob=-0.2, parent_index=0),
+    ]
+    outputs: dict[int, list] = defaultdict(list)
+    controller._install_live(controller.groups["parent"], live, outputs)
+    output = outputs[0][0]
+    assert output.finish_reason == FinishReason.ERROR
+    assert output.error is not None
+    assert output.finish_reason != FinishReason.ABORT
+    assert "parent" not in controller.groups
+    assert controller.req_to_group == {}
+    assert controller.fork_policy_events == ["error"]
+    parent = sched.requests.get("parent")
+    assert parent is None or parent.is_finished()
+
+
+def test_fork_policy_preempt_frees_a_non_beam_request_then_forks():
+    controller, sched, _parent = _controller()
+    controller.fork_policy = "preempt"
+    greedy = _request("greedy", width=1)
+    greedy.sampling_params = SamplingParams(max_tokens=4)
+    sched.requests["greedy"] = greedy
+    sched.running.append(greedy)
+    sched.waiting = _Wait()
+    sched._preempt_request = lambda request, _ts: (
+        setattr(request, "status", RequestStatus.PREEMPTED),
+        setattr(request, "num_computed_tokens", 0),
+        sched.waiting.prepend_request(request),
+    )
+    live = [
+        BeamChoice(tokens=[7], cum_logprob=-0.1, parent_index=0),
+        BeamChoice(tokens=[8], cum_logprob=-0.2, parent_index=0),
+    ]
+    outputs: dict[int, list] = defaultdict(list)
+    controller._install_live(controller.groups["parent"], live, outputs)
+    assert not any(outputs.values())
+    assert controller.fork_policy_events == ["preempt"]
+    assert greedy.status == RequestStatus.PREEMPTED
+    assert len(controller.groups["parent"].slots) == 2
+    assert controller.groups["parent"].generated == [[7], [8]]
+
+
+def test_gpu_beam_result_steps_without_host_logprobs():
+    from vllm.v1.core.sched.beam_select import DeviceBeamChoice, DeviceBeamStep
+
+    controller, _sched, _parent = _controller()
+    controller.set_gpu_results(
+        {
+            "parent": DeviceBeamStep(
+                live=[
+                    DeviceBeamChoice(0, 7, -0.1),
+                    DeviceBeamChoice(0, 8, -0.2),
+                ],
+                finished=[],
+                stop=False,
+            )
+        }
+    )
+    outputs: dict[int, list] = defaultdict(list)
+    controller.advance(outputs)
+    assert not any(outputs.values())
+    assert controller.groups["parent"].generated == [[7], [8]]
+    assert controller._gpu_results == {}
+
+
+def test_gpu_select_flag_off_skips_the_plan(monkeypatch):
+    monkeypatch.setenv("VLLM_BEAM_GPU_SELECT", "0")
+    controller, _sched, _parent = _controller()
+    assert controller.plan_select({"parent": 1}) is None
+    monkeypatch.setenv("VLLM_BEAM_GPU_SELECT", "1")
+    planned = controller.plan_select({"parent": 1})
+    assert planned is not None
+    assert planned.groups[0].request_id == "parent"
+
+
+def test_fork_policy_unset_records_nothing():
+    controller, _sched, _parent = _controller()
+    assert controller.fork_policy is None
+    live = [
+        BeamChoice(tokens=[7], cum_logprob=-0.1, parent_index=0),
+        BeamChoice(tokens=[8], cum_logprob=-0.2, parent_index=0),
+    ]
+    outputs: dict[int, list] = defaultdict(list)
+    controller._install_live(controller.groups["parent"], live, outputs)
+    assert controller.fork_policy_events == []
+    assert len(controller.groups["parent"].slots) == 2
+
+
 def test_inflight_beam_step_holds_one_phase():
     controller, _sched, _parent = _controller()
     assert controller.beam_step_in_flight() is False

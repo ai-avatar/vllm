@@ -4,7 +4,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.multimodal.utils import strip_covered_mm_data
 from vllm.utils.gc_utils import untrack_long_lists
@@ -360,6 +360,10 @@ class SchedulerOutput:
     # Engine beam search: token and block-table replacements applied before
     # the cached-request block append. Empty unless --beam-search-impl=engine.
     beam_reassigns: list[BeamReassign] = field(default_factory=list)
+
+    # Device beam selection for the rows in this step. None keeps selection
+    # on the CPU in update_from_output. A BeamSelectPlan when GPU select is on.
+    beam_select: Any | None = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

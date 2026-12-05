@@ -234,6 +234,8 @@ class SchedulerStats:
     num_skipped_waiting_reqs: int = 0
     # requests preempted since the previous stats, counted at preemption time
     num_preempted_reqs: int = 0
+    # requests failed by a logits processor since the previous stats
+    num_logits_processor_failures: int = 0
 
     num_kv_fetch_reqs_by_stage: dict[str, int] = field(default_factory=dict)
 

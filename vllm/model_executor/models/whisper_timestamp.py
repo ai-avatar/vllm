@@ -29,6 +29,17 @@ logger = init_logger(__name__)
 
 NEG_INF = float("-inf")
 _TRITON_MASK_FAILED = False
+_FUSED_BLOCK = 1024
+
+
+def _constexpr_bucket(width: int) -> int:
+    """Next power of two, capped. The fused kernel loops this many times."""
+    bucket = 128
+    while bucket < width and bucket < 8192:
+        bucket *= 2
+    return bucket
+
+
 _VOCAB_IDS: dict[tuple[str, int | None, int], torch.Tensor] = {}
 
 
@@ -124,6 +135,74 @@ def _logsumexp(values: list[float]) -> float:
         return NEG_INF
     peak = max(finite)
     return peak + math.log(sum(math.exp(v - peak) for v in finite))
+
+
+def try_apply_whisper_timestamp_indexed(
+    logits: torch.Tensor,
+    token_ids: torch.Tensor,
+    slots: torch.Tensor,
+    prompt_len: torch.Tensor,
+    pos: torch.Tensor,
+    timestamp_begin: torch.Tensor,
+    no_timestamps_token_id: torch.Tensor,
+    eos_token_id: torch.Tensor,
+    max_initial_timestamp_index: torch.Tensor,
+    active: torch.Tensor,
+    *,
+    detect_timestamp_from_logprob: bool = True,
+) -> bool:
+    """Mask rows with one CUDA kernel. False leaves the torch path in place.
+
+    ``token_ids`` and the per-slot config are the full request buffers, not a
+    gathered batch. ``slots[row]`` picks the request. ``pos[row] + 1`` is the
+    length of the token being sampled. Nothing here is built from a host list.
+    """
+    global _TRITON_MASK_FAILED
+    if (
+        _TRITON_MASK_FAILED
+        or not HAS_TRITON
+        or not logits.is_cuda
+        or logits.shape[0] == 0
+        or token_ids.shape[1] == 0
+    ):
+        return False
+    try:
+        if not slots.is_contiguous():
+            slots = slots.contiguous()
+        if not pos.is_contiguous():
+            pos = pos.contiguous()
+        width = int(token_ids.shape[1])
+        vocab = int(logits.shape[1])
+        hist = _constexpr_bucket(width)
+        # A history longer than the largest bucket keeps the torch path.
+        if hist < width or vocab < 1:
+            return False
+        blocks = (vocab + _FUSED_BLOCK - 1) // _FUSED_BLOCK
+        _whisper_ts_fused_kernel[(logits.shape[0],)](
+            logits,
+            logits.stride(0),
+            token_ids,
+            token_ids.stride(0),
+            slots,
+            prompt_len,
+            pos,
+            timestamp_begin,
+            no_timestamps_token_id,
+            eos_token_id,
+            max_initial_timestamp_index,
+            active,
+            width,
+            vocab,
+            BLOCK=_FUSED_BLOCK,
+            HIST=hist,
+            NBLOCKS=blocks,
+            DETECT=detect_timestamp_from_logprob,
+        )
+        return True
+    except Exception:
+        _TRITON_MASK_FAILED = True
+        logger.exception("Whisper timestamp fused mask failed; using the torch mask.")
+        return False
 
 
 def apply_whisper_timestamp_logits_batch(
@@ -416,3 +495,111 @@ if HAS_TRITON:
         ban = ban | (has_cap & (cols > (begin + cap)))
         logits = tl.where(ban, float("-inf"), logits)
         tl.store(logits_ptr + row * logits_stride + cols, logits, mask=mask)
+
+    @triton.jit
+    def _whisper_ts_fused_kernel(
+        logits_ptr,
+        logits_stride,
+        token_ptr,
+        token_stride,
+        slots_ptr,
+        prompt_len_ptr,
+        pos_ptr,
+        begin_ptr,
+        no_ts_ptr,
+        eos_ptr,
+        cap_ptr,
+        active_ptr,
+        token_width,
+        vocab,
+        BLOCK: tl.constexpr,
+        HIST: tl.constexpr,
+        NBLOCKS: tl.constexpr,
+        DETECT: tl.constexpr,
+    ):
+        """History, structural mask, and timestamp-mass check in one launch."""
+        row = tl.program_id(0)
+        slot = tl.load(slots_ptr + row)
+        if tl.load(active_ptr + slot) == 0:
+            return
+        begin = tl.load(begin_ptr + slot)
+        no_ts = tl.load(no_ts_ptr + slot)
+        eos = tl.load(eos_ptr + slot)
+        cap = tl.load(cap_ptr + slot)
+        prompt_len = tl.load(prompt_len_ptr + slot)
+        seq_len = tl.load(pos_ptr + row) + 1
+        seq_len = tl.minimum(tl.maximum(seq_len, 0), token_width)
+        prompt_len = tl.minimum(tl.maximum(prompt_len, 0), token_width)
+        token_row = token_ptr + slot * token_stride
+        last_prompt_idx = tl.maximum(prompt_len - 1, 0)
+        prompt_last = tl.load(token_row + last_prompt_idx, mask=prompt_len > 0, other=0)
+        prompt_opened = tl.where((prompt_len > 0) & (prompt_last >= begin), 1, 0)
+        gen_len = tl.maximum(seq_len - prompt_len, 0)
+        end_idx = tl.maximum(seq_len - 1, 0)
+        prev_idx = tl.maximum(seq_len - 2, 0)
+        tok_end = tl.load(token_row + end_idx, mask=seq_len > 0, other=0)
+        tok_prev = tl.load(token_row + prev_idx, mask=seq_len > 1, other=0)
+        last = tl.where(gen_len > 0, tok_end, prompt_last)
+        hist_len = gen_len + prompt_opened
+        last_was = tl.where((hist_len > 0) & (last >= begin), 1, 0)
+        penult = tl.where(gen_len >= 2, tok_prev, prompt_last)
+        penult_was = tl.where((hist_len < 2) | (penult >= begin), 1, 0)
+        start = tl.maximum(tl.where(prompt_opened != 0, prompt_len - 1, prompt_len), 0)
+        any_ts = 0
+        last_ts = 0
+        for i in range(HIST):
+            in_hist = (i < token_width) & (i >= start) & (i < seq_len)
+            tok = tl.load(token_row + i, mask=in_hist, other=0)
+            is_ts = in_hist & (tok >= begin)
+            last_ts = tl.where(is_ts, tok, last_ts)
+            any_ts = tl.where(is_ts, 1, any_ts)
+        closing = (any_ts != 0) & (last_was != 0) & (penult_was == 0)
+        ts_floor = tl.where(
+            any_ts == 0,
+            begin,
+            tl.where(closing, last_ts, last_ts + 1),
+        )
+        force_first = tl.where((gen_len == 0) & (prompt_opened == 0), 1, 0)
+        no_ts_ok = (no_ts >= 0) & (no_ts < vocab)
+        neg = -1.0e20
+        text_max = neg
+        ts_max = neg
+        for block_id in range(NBLOCKS):
+            cols = block_id * BLOCK + tl.arange(0, BLOCK)
+            mask = cols < vocab
+            ptr = logits_ptr + row * logits_stride + cols
+            logits = tl.load(ptr, mask=mask, other=0.0)
+            ban = (cols == no_ts) & no_ts_ok
+            ban = ban | ((last_was != 0) & (penult_was != 0) & (cols >= begin))
+            ban = ban | ((last_was != 0) & (penult_was == 0) & (cols < eos))
+            ban = ban | ((cols >= begin) & (cols < ts_floor))
+            ban = ban | ((force_first != 0) & (cols < begin))
+            has_cap = (force_first != 0) & (cap >= 0)
+            ban = ban | (has_cap & (cols > (begin + cap)))
+            logits = tl.where(ban, float("-inf"), logits)
+            tl.store(ptr, logits, mask=mask)
+            text_vals = tl.where(mask & (ban == 0) & (cols < begin), logits, neg)
+            ts_vals = tl.where(mask & (ban == 0) & (cols >= begin), logits, neg)
+            text_max = tl.maximum(text_max, tl.max(text_vals, axis=0))
+            ts_max = tl.maximum(ts_max, tl.max(ts_vals, axis=0))
+        if DETECT:
+            # Second pass matches torch.logsumexp: max, then sum of exp.
+            ts_sum = 0.0
+            for block_id in range(NBLOCKS):
+                cols = block_id * BLOCK + tl.arange(0, BLOCK)
+                mask = cols < vocab
+                ptr = logits_ptr + row * logits_stride + cols
+                logits = tl.load(ptr, mask=mask, other=neg)
+                keep = mask & (cols >= begin) & (logits > -1.0e19)
+                shifted = tl.where(keep, tl.exp(logits - ts_max), 0.0)
+                ts_sum += tl.sum(shifted, axis=0)
+            ts_lse = tl.where(ts_sum > 0, ts_max + tl.log(ts_sum), float("-inf"))
+            text_cmp = tl.where(text_max > -1.0e19, text_max, float("-inf"))
+            do_force = (begin < vocab) & (ts_lse > text_cmp)
+            for block_id in range(NBLOCKS):
+                cols = block_id * BLOCK + tl.arange(0, BLOCK)
+                mask = cols < vocab
+                ptr = logits_ptr + row * logits_stride + cols
+                logits = tl.load(ptr, mask=mask, other=0.0)
+                logits = tl.where(do_force & (cols < begin), float("-inf"), logits)
+                tl.store(ptr, logits, mask=mask)

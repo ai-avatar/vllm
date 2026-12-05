@@ -279,14 +279,14 @@ def test_apply_does_not_build_tensors_from_host_lists(monkeypatch):
     assert out.shape == logits.shape
 
 
-def test_processor_failure_leaves_logits_and_stays_up():
+def test_processor_failure_fails_the_rows_and_stays_up():
     import torch
 
     prompt = [1, 2, TS0]
     width = 6
     row = prompt + [0] * (width - len(prompt))
     tokens = torch.tensor([row, row], dtype=torch.long)
-    proc = _processor(tokens, [len(prompt), len(prompt)])
+    proc = _processor(tokens, [len(prompt), len(prompt)], active=2)
     logits = torch.tensor([_row(), _row()], dtype=torch.float32)
 
     def _crash(*_args, **_kwargs):
@@ -296,7 +296,38 @@ def test_processor_failure_leaves_logits_and_stays_up():
 
     proc._apply_impl = _crash
     out = proc.apply(logits.clone(), _context(2, len(prompt)))
-    assert torch.equal(out, logits)
+    assert torch.isneginf(out).all()
+    assert proc.failure_count == 2
+    failed = proc.take_failures()
+    assert [row for row, _message in failed] == [0, 1]
+    assert all("40" in message for _row, message in failed)
+    assert proc.take_failures() == []
+
+
+def test_injected_processor_failure_leaves_the_other_row_masked():
+    import torch
+
+    from vllm.model_executor.models.whisper_logits import (
+        collect_logits_processor_failures,
+    )
+
+    prompt = [1, 2, TS0]
+    width = 6
+    row = prompt + [0] * (width - len(prompt))
+    tokens = torch.tensor([row, row], dtype=torch.long)
+    proc = _processor(tokens, [len(prompt), len(prompt)], active=2)
+    proc._fail_slots.add(1)
+    logits = torch.tensor([_row(), _row()], dtype=torch.float32)
+    out = proc.apply(logits.clone(), _context(2, len(prompt)))
+    # Row 0 still follows the prompt-timestamp rule. Row 1 is not sampled.
+    assert all(math.isinf(out[0, i].item()) for i in range(TS0, VOCAB))
+    assert math.isfinite(out[0, 1].item())
+    assert torch.isneginf(out[1]).all()
+    assert proc.failure_count == 1
+    errors = collect_logits_processor_failures([proc], ["ok", "bad"])
+    assert list(errors) == ["bad"]
+    assert "injected" in errors["bad"]
+    assert "ok" not in errors
 
 
 def test_uniform_timestamp_mass_matches_the_per_row_path():
@@ -357,8 +388,26 @@ def test_odd_batch_with_cudagraph_padding_on_gpu():
         seq_lens_upper_bound_np=ctx.seq_lens_upper_bound_np,
     )
     logits = torch.tensor([_row()] * n, dtype=torch.float32, device="cuda")
+    from vllm.model_executor.models import whisper_timestamp as ts
+
     out = proc.apply(logits.clone(), ctx)
+    # The fused kernel has to run. A compile failure falls back to torch and
+    # would hide the launch-cost regression.
+    assert ts.HAS_TRITON
+    assert not ts._TRITON_MASK_FAILED
+    ref = ts.apply_whisper_timestamp_logits_batch(
+        tokens.cpu(),
+        logits.cpu().clone(),
+        prompt_lens=torch.tensor([len(prompt)] * n),
+        seq_lens=torch.tensor([len(prompt)] * n),
+        timestamp_begin=torch.tensor([TS0] * n),
+        no_timestamps_token_id=torch.tensor([NO_TS] * n),
+        eos_token_id=torch.tensor([EOS] * n),
+        max_initial_timestamp_index=torch.tensor([-1] * n),
+        active=torch.tensor([True] * n),
+    )
     assert out.shape[0] == n
+    assert torch.equal(out.cpu(), ref)
     for i in range(n):
         assert all(math.isinf(out[i, j].item()) for j in range(TS0, VOCAB))
         assert math.isfinite(out[i, 1].item())

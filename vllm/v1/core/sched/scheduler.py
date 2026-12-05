@@ -283,6 +283,7 @@ class Scheduler(SchedulerInterface):
 
         # Preemptions since the last make_stats(), for the preemption counter.
         self._num_preempted_reqs = 0
+        self._logits_processor_failures = 0
 
         # Counter for requests waiting for streaming input. Used to calculate
         # number of unfinished requests
@@ -1948,6 +1949,9 @@ class Scheduler(SchedulerInterface):
             scheduler_output.beam_reassigns = self.beam_controller.take_reassigns(
                 set(num_scheduled_tokens)
             )
+            scheduler_output.beam_select = self.beam_controller.plan_select(
+                num_scheduled_tokens
+            )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -2569,6 +2573,21 @@ class Scheduler(SchedulerInterface):
         if self.beam_controller is not None:
             # Drop this step before any work that might schedule again.
             self.beam_controller.complete_beam_step(id(scheduler_output))
+            self.beam_controller.set_gpu_results(model_runner_output.beam_select or {})
+        logits_processor_errors = dict(
+            model_runner_output.logits_processor_errors or {}
+        )
+        if self.beam_controller is not None and logits_processor_errors:
+            remapped: dict[str, str] = {}
+            for req_id, message in logits_processor_errors.items():
+                group_id = self.beam_controller.req_to_group.get(req_id, req_id)
+                remapped.setdefault(group_id, message)
+            logits_processor_errors = remapped
+        failed_logits_processor_ids = set(logits_processor_errors)
+        if self.beam_controller is not None and failed_logits_processor_ids:
+            failed_logits_processor_ids.update(
+                self.beam_controller.expand_ids(list(logits_processor_errors))
+            )
         # A step with tokens can make schedule() produce work again.
         if (
             scheduler_output.total_num_scheduled_tokens
@@ -2658,6 +2677,9 @@ class Scheduler(SchedulerInterface):
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
                 # skip failed or rescheduled requests from KV load failure
                 continue
+            if req_id in failed_logits_processor_ids:
+                # The logits processor failed this request. Do not sample it.
+                continue
             if request is None or request.is_finished():
                 # The request is already finished. This can happen if the
                 # request is aborted while the model is executing it (e.g.,
@@ -2745,12 +2767,14 @@ class Scheduler(SchedulerInterface):
             ):
                 # The worker sampled an argmax. Beam search replaces it from
                 # the logprob row, so the token must not be appended here.
-                row = (
-                    logprobs.slice_request(req_index, len(new_token_ids))
-                    if logprobs
-                    else None
-                )
-                self.beam_controller.stash(request, row)
+                # A device step already chose the token; skip the host lists.
+                if not self.beam_controller.has_gpu_result(request.request_id):
+                    row = (
+                        logprobs.slice_request(req_index, len(new_token_ids))
+                        if logprobs
+                        else None
+                    )
+                    self.beam_controller.stash(request, row)
                 continue
 
             # Check for stop and update request status.
@@ -2936,6 +2960,13 @@ class Scheduler(SchedulerInterface):
 
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
+        for req_id, message in logits_processor_errors.items():
+            request_errors[req_id] = RequestError(
+                code="generation_error",
+                message=message,
+            )
+        if logits_processor_errors:
+            self._logits_processor_failures += len(logits_processor_errors)
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()
@@ -3825,6 +3856,10 @@ class Scheduler(SchedulerInterface):
         num_running, num_waiting = self.get_request_counts()
         num_deferred = len(self.deferred_waiting)
         num_preempted_reqs, self._num_preempted_reqs = self._num_preempted_reqs, 0
+        num_logits_processor_failures, self._logits_processor_failures = (
+            self._logits_processor_failures,
+            0,
+        )
         queued_workload = None
         if self.queued_workload_tally is not None:
             queued_workload = self.queued_workload_tally.summary()
@@ -3833,6 +3868,7 @@ class Scheduler(SchedulerInterface):
             num_waiting_reqs=num_waiting - num_deferred,
             num_skipped_waiting_reqs=num_deferred,
             num_preempted_reqs=num_preempted_reqs,
+            num_logits_processor_failures=num_logits_processor_failures,
             num_kv_fetch_reqs_by_stage=self._kv_fetch_counts.copy(),
             kv_cache_usage=self.kv_cache_manager.usage,
             prefix_cache_stats=prefix_cache_stats,

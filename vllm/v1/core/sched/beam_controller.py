@@ -11,6 +11,7 @@ processed logprobs.
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -21,6 +22,12 @@ from vllm.v1.core.sched.beam import (
     Hypothesis,
     rank_hypotheses,
     select_beams,
+)
+from vllm.v1.core.sched.beam_select import (
+    BeamSelectGroupPlan,
+    BeamSelectPlan,
+    DeviceBeamStep,
+    beam_gpu_select_enabled,
 )
 from vllm.v1.core.sched.output import BeamReassign
 from vllm.v1.engine import EngineCoreOutput, FinishReason
@@ -69,6 +76,13 @@ class BeamSearchController:
         # Scheduler outputs that scheduled beam rows and have not been applied
         # yet. While this is non-empty, beam rows stay on that phase.
         self.inflight_outputs: set[int] = set()
+        # Device selection for the step being applied. Empty uses select_beams.
+        self._gpu_results: dict[str, DeviceBeamStep] = {}
+        # Test-only. None in production, so the fork path does not branch.
+        self.fork_policy = _fork_policy_from_env()
+        self.fork_policy_events: list[str] = []
+        # How many times the preempt test hook has refused a fork.
+        self._fork_policy_forced = 0
 
     def owns(self, req_id: str) -> bool:
         return req_id in self.req_to_group
@@ -126,8 +140,9 @@ class BeamSearchController:
         self.pending_outputs.clear()
 
         for group in list(self.groups.values()):
+            has_gpu = group.request_id in self._gpu_results
             missing = any(slot not in group.pending for slot in group.slots)
-            if not group.slots or missing:
+            if not has_gpu and (not group.slots or missing):
                 continue
             try:
                 self._step(group, outputs)
@@ -150,6 +165,41 @@ class BeamSearchController:
                             "Failed to stop beam group %s.", group.request_id
                         )
                         self._forget_group(group.request_id)
+        self._gpu_results.clear()
+
+    def set_gpu_results(self, results: dict[str, DeviceBeamStep]) -> None:
+        """Install device beam steps for the output being applied."""
+        self._gpu_results = results
+
+    def has_gpu_result(self, req_id: str) -> bool:
+        group_id = self.req_to_group.get(req_id)
+        return group_id is not None and group_id in self._gpu_results
+
+    def plan_select(self, scheduled: dict[str, int]) -> BeamSelectPlan | None:
+        """Groups whose rows are all in this step, for device selection."""
+        if not beam_gpu_select_enabled():
+            return None
+        groups: list[BeamSelectGroupPlan] = []
+        for group in self.groups.values():
+            if not group.slots or any(slot not in scheduled for slot in group.slots):
+                continue
+            groups.append(
+                BeamSelectGroupPlan(
+                    request_id=group.request_id,
+                    width=group.width,
+                    generated_before=len(group.generated[0]) if group.generated else 0,
+                    max_tokens=group.max_tokens,
+                    patience=group.patience,
+                    existing_finished=len(group.finished),
+                    ignore_eos=group.ignore_eos,
+                    eos_token_ids=tuple(sorted(group.eos_token_ids)),
+                    slots=tuple(group.slots),
+                    cum_logprobs=tuple(group.cum_logprobs),
+                )
+            )
+        if not groups:
+            return None
+        return BeamSelectPlan(tuple(groups))
 
     def unscheduled_count(self, req_id: str, scheduled: dict[str, int]) -> int:
         group = self.groups[self.req_to_group[req_id]]
@@ -460,9 +510,14 @@ class BeamSearchController:
     def _step(
         self, group: BeamGroup, outputs: dict[int, list[EngineCoreOutput]]
     ) -> None:
-        per_beam = [group.pending[slot] for slot in group.slots]
+        gpu = self._gpu_results.pop(group.request_id, None)
+        per_beam = [
+            group.pending[slot] for slot in group.slots if slot in group.pending
+        ]
         group.pending.clear()
-        if any(not pairs for pairs in per_beam):
+        if gpu is not None:
+            result = gpu.to_step(group.generated)
+        elif any(not pairs for pairs in per_beam) or len(per_beam) != len(group.slots):
             logger.error(
                 "Beam group %s sampled without logprobs; stopping it.",
                 group.request_id,
@@ -473,18 +528,19 @@ class BeamSearchController:
                 f"Beam group {group.request_id} sampled without logprobs.",
             )
             return
-        result = select_beams(
-            per_beam,
-            group.generated,
-            group.cum_logprobs,
-            beam_width=group.width,
-            eos_token_ids=group.eos_token_ids,
-            generated_before=len(group.generated[0]) if group.generated else 0,
-            max_tokens=group.max_tokens,
-            patience=group.patience,
-            existing_finished=len(group.finished),
-            ignore_eos=group.ignore_eos,
-        )
+        else:
+            result = select_beams(
+                per_beam,
+                group.generated,
+                group.cum_logprobs,
+                beam_width=group.width,
+                eos_token_ids=group.eos_token_ids,
+                generated_before=len(group.generated[0]) if group.generated else 0,
+                max_tokens=group.max_tokens,
+                patience=group.patience,
+                existing_finished=len(group.finished),
+                ignore_eos=group.ignore_eos,
+            )
         group.finished.extend(result.finished)
         if result.stop or not result.live:
             self._emit_and_release(group, outputs)
@@ -498,6 +554,18 @@ class BeamSearchController:
         outputs: dict[int, list[EngineCoreOutput]],
     ) -> None:
         scheduler = self.scheduler
+        policy = self.fork_policy
+        if policy == "error":
+            self.fork_policy_events.append("error")
+            self._error_into(
+                group,
+                outputs,
+                (f"Not enough free KV blocks to fork beam group {group.request_id}."),
+            )
+            return
+        if policy == "shrink" and len(live) > 1:
+            self.fork_policy_events.append("shrink")
+            live = list(live[:1])
         old_slots = list(group.slots)
         free = max(0, scheduler.max_num_running_reqs - len(scheduler.running))
         # Existing slots are reused. Only a beam past that needs a new row.
@@ -720,6 +788,13 @@ class BeamSearchController:
     def _forks_fit(self, forks: list[tuple[str, int]]) -> bool:
         if not forks:
             return True
+        if self.fork_policy == "preempt" and self._fork_policy_forced < 2:
+            # The caller checks once, then the preemption loop checks again.
+            # Refuse both so a victim is preempted, then allow the fork.
+            self._fork_policy_forced += 1
+            if self._fork_policy_forced == 1:
+                self.fork_policy_events.append("preempt")
+            return False
         can = getattr(self.scheduler.kv_cache_manager, "can_fork_beams", None)
         if can is None:
             return True
@@ -769,6 +844,19 @@ class BeamSearchController:
         current = params.logprobs or 0
         if current < num_logprobs:
             params.logprobs = num_logprobs
+
+
+def _fork_policy_from_env() -> str | None:
+    """``VLLM_BEAM_FORK_POLICY`` is shrink, preempt, or error. Unset is off.
+
+    Read once when the controller is created. The schedule loop does not
+    look at it. ``_install_live`` checks the stored value, which stays None
+    unless a test set the variable or the attribute.
+    """
+    value = os.environ.get("VLLM_BEAM_FORK_POLICY", "").strip().lower()
+    if value in {"shrink", "preempt", "error"}:
+        return value
+    return None
 
 
 def _logprob_pairs(row: LogprobsLists | None) -> list[tuple[int, float]]:

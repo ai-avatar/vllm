@@ -26,9 +26,12 @@ processed logprobs, so repetition penalties and logits processors are part of
 the ranking. Returned logprobs for every request on that engine use processed
 logprobs.
 
-Async scheduling stays on. A beam row is not given a placeholder token: the
-next token does not exist until this step's logprobs have been selected, and
-scheduling it earlier would feed the slot's previous sample into the model.
+Async scheduling stays on. Beam selection runs on the GPU in the worker,
+before the async output copy, so the scheduler only receives the chosen
+tokens. `VLLM_BEAM_GPU_SELECT=0` keeps that step on the CPU. A beam row is
+not given a placeholder token: the next token does not exist until this
+step's logprobs have been selected, and scheduling it earlier would feed
+the slot's previous sample into the model.
 While a step that scheduled beam rows is still in flight, other beam rows
 wait, so the groups stay in one phase instead of alternating halves. Greedy
 and other non-beam requests still run in that gap and still overlap
@@ -44,6 +47,10 @@ abort.
 Under KV pressure the scheduler preempts other running requests, or requeues
 another beam group as a whole from its prompt, to free blocks for the fork.
 The group is finished with an error only when it cannot fit even alone.
+Those three outcomes (keep the beams that fit, preempt or requeue, finish
+with an error) are what a failed fork does. `VLLM_BEAM_FORK_POLICY` is a
+test hook (`shrink`, `preempt`, or `error`) that forces one of them. Leave
+it unset in a serving process.
 
 A transcription or translation request with `use_beam_search: true` then
 makes one `generate` call. `n` is the beam width. The search uses CTranslate2
@@ -84,3 +91,9 @@ to the no-timestamps id plus one) and `whisper_max_initial_timestamp_index`.
 Requests that omit the keys are left unchanged. If the decoder prompt already
 ends in a timestamp such as `<|0.00|>`, that token is the opening timestamp
 and the first generated token is text, not a second opening timestamp.
+
+On CUDA the mask is one kernel per step: token history, the structural
+bans, and the timestamp-mass check. A row whose processor raises is finished
+with `FinishReason.ERROR` and a `generation_error` request error. The other
+rows in the batch stay masked, and `vllm:logits_processor_failures` counts
+the failed requests. The engine keeps serving.

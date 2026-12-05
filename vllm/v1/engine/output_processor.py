@@ -861,6 +861,8 @@ class OutputProcessor:
                     retryable=True,
                 )
                 pooling_output = EMPTY_CPU_TENSOR
+            if request_error is None and engine_core_output.error is not None:
+                request_error = engine_core_output.error
 
             if pooling_output is None:
                 assert req_state.detokenizer is not None
