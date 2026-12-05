@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Device beam selection for engine beam search.
 
-The CPU ``select_beams`` path stays the reference. This module runs the same
-CTranslate2 step on a tensor so the worker can do it before the async output
-copy. Only the chosen tokens, parents, and scores come back to the scheduler.
+The CPU ``select_beams`` path stays the reference and the default. With
+``VLLM_BEAM_GPU_SELECT=1`` the worker runs the same step in one Triton
+kernel, then copies the chosen tokens back on the async stream.
 
 Length penalty is applied once, when the search stops, by ``rank_hypotheses``
 on the CPU. The per-step score is the joint logprob, matching ``select_beams``.
@@ -25,8 +25,8 @@ from vllm.v1.core.sched.beam import BeamChoice, BeamStepResult, Hypothesis
 def beam_gpu_select_enabled() -> bool:
     """Off unless ``VLLM_BEAM_GPU_SELECT`` is 1/true/on.
 
-    The device step launches hundreds of small kernels and is slower than
-    ``select_beams`` on the host, so the CPU path stays the default.
+    The device step is one fused kernel. It stays off until an A100 run
+    shows it is faster than ``select_beams`` at low concurrency.
     """
     raw = os.environ.get("VLLM_BEAM_GPU_SELECT", "0").strip().lower()
     return raw in {"1", "true", "yes", "on"}
@@ -196,6 +196,13 @@ class BeamSelectGpu:
         return out
 
 
+def _use_fused_kernel(device: torch.device) -> bool:
+    """CUDA uses the fused kernel. ``TRITON_INTERPRET=1`` runs it on CPU."""
+    if os.environ.get("TRITON_INTERPRET", "0") == "1":
+        return True
+    return device.type == "cuda"
+
+
 def select_beam_batch(
     token_ids: torch.Tensor,
     logprobs: torch.Tensor,
@@ -213,145 +220,36 @@ def select_beam_batch(
     max_width: int,
 ) -> BeamSelectGpu:
     """One CTranslate2 step for every group. ``max_width`` avoids a device sync."""
-    group_count, parents, cols = token_ids.shape
-    device = token_ids.device
-    if group_count == 0 or max_width < 1 or cols == 0 or parents == 0:
-        empty = _empty(group_count, max(max_width, 1), device)
-        empty.group_ids = []
-        return empty
-
-    if parents > 1:
-        # The first expansion uses only parent 0. A boolean index would sync.
-        parent_cols = torch.arange(parents, device=device).unsqueeze(0)
-        first_step = (generated_before == 0).unsqueeze(1)
-        parent_valid = parent_valid & ~(first_step & (parent_cols > 0))
-
-    scores = logprobs.to(torch.float64)
-    cums = parent_cum.to(torch.float64)
-    finite = torch.isfinite(scores) & parent_valid.unsqueeze(-1)
-    same = token_ids.unsqueeze(-1) == token_ids.unsqueeze(-2)
-    index = torch.arange(cols, device=device)
-    earlier = index.view(cols, 1) < index.view(1, cols)
-    duplicate = (same & earlier.view(1, 1, cols, cols) & finite.unsqueeze(-1)).any(
-        dim=2
-    )
-    keep = finite & ~duplicate
-    joint = torch.where(keep, cums.unsqueeze(-1) + scores, float("-inf"))
-
-    flat_joint = joint.reshape(group_count, parents * cols)
-    flat_parent = (
-        torch.arange(parents, device=device)
-        .view(1, parents, 1)
-        .expand(group_count, parents, cols)
-        .reshape(group_count, parents * cols)
-    )
-    flat_token = token_ids.reshape(group_count, parents * cols)
-    order = torch.arange(parents * cols, device=device).expand(group_count, -1)
-    order = order.contiguous()
-    order = _stable_reorder(flat_token, order, descending=False)
-    order = _stable_reorder(flat_parent, order, descending=False)
-    order = _stable_reorder(flat_joint, order, descending=True)
-
-    merged = min(parents * cols, max(1, max_width * 2))
-    top = order[:, :merged]
-    top_joint = flat_joint.gather(1, top)
-    top_parent = flat_parent.gather(1, top)
-    top_token = flat_token.gather(1, top)
-    if top_joint.shape[1] < max_width:
-        pad = max_width - top_joint.shape[1]
-        top_joint = torch.nn.functional.pad(top_joint, (0, pad), value=float("-inf"))
-        top_parent = torch.nn.functional.pad(top_parent, (0, pad))
-        top_token = torch.nn.functional.pad(top_token, (0, pad))
-    merged = top_joint.shape[1]
-    prefix = torch.arange(merged, device=device).unsqueeze(0) < (width * 2).unsqueeze(1)
-    valid = torch.isfinite(top_joint) & prefix
-    is_eos = (
-        (top_token.unsqueeze(-1) == eos_ids.unsqueeze(1)) & eos_valid.unsqueeze(1)
-    ).any(dim=-1)
-    is_eos = is_eos & ~ignore_eos.unsqueeze(1) & valid
-    is_last = (generated_before + 1) >= max_tokens
-
-    live_parent = torch.zeros(group_count, max_width, dtype=torch.long, device=device)
-    live_token = torch.zeros(group_count, max_width, dtype=torch.long, device=device)
-    live_cum = torch.zeros(group_count, max_width, dtype=torch.float64, device=device)
-    live_valid = torch.zeros(group_count, max_width, dtype=torch.bool, device=device)
-    fin_parent = torch.zeros(group_count, max_width, dtype=torch.long, device=device)
-    fin_token = torch.zeros(group_count, max_width, dtype=torch.long, device=device)
-    fin_cum = torch.zeros(group_count, max_width, dtype=torch.float64, device=device)
-    fin_valid = torch.zeros(group_count, max_width, dtype=torch.bool, device=device)
-    fin_is_stop = torch.zeros(group_count, max_width, dtype=torch.bool, device=device)
-    live_count = torch.zeros(group_count, dtype=torch.long, device=device)
-    fin_count = torch.zeros(group_count, dtype=torch.long, device=device)
-    secondary = width.clone()
-
-    for slot in range(max_width):
-        active = (slot < width) & valid[:, slot]
-        finish = active & (is_eos[:, slot] | is_last)
-        fin_parent = _write_slot(fin_parent, top_parent[:, slot], fin_count, finish)
-        fin_token = _write_slot(fin_token, top_token[:, slot], fin_count, finish)
-        fin_cum = _write_slot(fin_cum, top_joint[:, slot], fin_count, finish)
-        fin_is_stop = _write_slot(fin_is_stop, is_eos[:, slot], fin_count, finish)
-        fin_valid = _write_slot(
-            fin_valid,
-            torch.ones(group_count, dtype=torch.bool, device=device),
-            fin_count,
-            finish,
+    if _use_fused_kernel(token_ids.device):
+        return _select_fused_local(
+            token_ids,
+            logprobs,
+            parent_valid,
+            parent_cum,
+            width,
+            eos_ids,
+            eos_valid,
+            generated_before,
+            max_tokens,
+            patience,
+            existing_finished,
+            ignore_eos,
+            max_width=max_width,
         )
-        fin_count = fin_count + finish.to(torch.long)
-
-        need = finish & ~is_last
-        found = torch.zeros(group_count, dtype=torch.bool, device=device)
-        repl_parent = torch.zeros(group_count, dtype=torch.long, device=device)
-        repl_token = torch.zeros(group_count, dtype=torch.long, device=device)
-        repl_joint = torch.zeros(group_count, dtype=torch.float64, device=device)
-        for offset in range(merged):
-            at = need & ~found & (secondary == offset)
-            usable = at & valid[:, offset] & ~is_eos[:, offset]
-            repl_parent = torch.where(usable, top_parent[:, offset], repl_parent)
-            repl_token = torch.where(usable, top_token[:, offset], repl_token)
-            repl_joint = torch.where(usable, top_joint[:, offset], repl_joint)
-            secondary = torch.where(at, secondary + 1, secondary)
-            found = found | usable
-
-        keep = active & ~finish
-        use_repl = need & found
-        write = keep | use_repl
-        src_parent = torch.where(use_repl, repl_parent, top_parent[:, slot])
-        src_token = torch.where(use_repl, repl_token, top_token[:, slot])
-        src_joint = torch.where(use_repl, repl_joint, top_joint[:, slot])
-        live_parent = _write_slot(live_parent, src_parent, live_count, write)
-        live_token = _write_slot(live_token, src_token, live_count, write)
-        live_cum = _write_slot(live_cum, src_joint, live_count, write)
-        live_valid = _write_slot(
-            live_valid,
-            torch.ones(group_count, dtype=torch.bool, device=device),
-            live_count,
-            write,
-        )
-        live_count = live_count + write.to(torch.long)
-
-    finite_patience = torch.isfinite(patience)
-    rounded = torch.round(width.to(torch.float64) * patience.to(torch.float64))
-    threshold = torch.where(
-        finite_patience,
-        rounded.to(torch.long),
-        torch.full_like(width, 1 << 30),
-    )
-    stop = is_last | ((existing_finished + fin_count) >= threshold)
-    live_valid = live_valid & ~stop.unsqueeze(1)
-    return BeamSelectGpu(
-        [],
-        live_parent,
-        live_token,
-        live_cum,
-        live_valid,
-        fin_parent,
-        fin_token,
-        fin_cum,
-        fin_valid,
-        fin_is_stop,
-        stop,
-        [],
+    return _select_reference(
+        token_ids,
+        logprobs,
+        parent_valid,
+        parent_cum,
+        width,
+        eos_ids,
+        eos_valid,
+        generated_before,
+        max_tokens,
+        patience,
+        existing_finished,
+        ignore_eos,
+        max_width=max_width,
     )
 
 
@@ -385,7 +283,7 @@ def select_plan_on_device(
     eos_count = max((len(group.eos_token_ids) for group in groups), default=1)
     eos_count = max(eos_count, 1)
 
-    src = torch.zeros(group_count, parents, dtype=torch.long)
+    src = torch.full((group_count, parents), -1, dtype=torch.long)
     parent_valid = torch.zeros(group_count, parents, dtype=torch.bool)
     parent_cum = torch.zeros(group_count, parents, dtype=torch.float64)
     width = torch.zeros(group_count, dtype=torch.long)
@@ -414,31 +312,252 @@ def select_plan_on_device(
             parent_cum[group_index, parent_index] = group.cum_logprobs[parent_index]
 
     pin = device.type == "cuda"
-    src_d = _h2d(src, device, pin)
-    valid_d = _h2d(parent_valid, device, pin)
-    cum_d = _h2d(parent_cum, device, pin)
-    safe = src_d.clamp(min=0)
-    gathered_ids = token_ids[safe]
-    gathered_lp = logprobs[safe]
-    gathered_lp = gathered_lp.masked_fill(~valid_d.unsqueeze(-1), float("-inf"))
-    selected = select_beam_batch(
-        gathered_ids,
-        gathered_lp,
-        valid_d,
-        cum_d,
-        _h2d(width, device, pin),
-        _h2d(eos_ids, device, pin),
-        _h2d(eos_ok, device, pin),
-        _h2d(generated_before, device, pin),
-        _h2d(max_tokens, device, pin),
-        _h2d(patience, device, pin),
-        _h2d(existing, device, pin),
-        _h2d(ignore, device, pin),
-        max_width=max_width,
-    )
+    if _use_fused_kernel(device):
+        from vllm.v1.core.sched.beam_select_triton import launch_fused_beam_select
+
+        selected = launch_fused_beam_select(
+            token_ids,
+            logprobs,
+            _h2d(src.to(torch.int32), device, pin),
+            _h2d(parent_cum, device, pin),
+            _h2d(width.to(torch.int32), device, pin),
+            _h2d(eos_ids, device, pin),
+            _h2d(eos_ok.to(torch.int32), device, pin),
+            _h2d(generated_before.to(torch.int32), device, pin),
+            _h2d(max_tokens.to(torch.int32), device, pin),
+            _h2d(patience, device, pin),
+            _h2d(existing.to(torch.int32), device, pin),
+            _h2d(ignore.to(torch.int32), device, pin),
+            max_width=max_width,
+        )
+    else:
+        src_d = _h2d(src, device, pin)
+        valid_d = _h2d(parent_valid, device, pin)
+        cum_d = _h2d(parent_cum, device, pin)
+        safe = src_d.clamp(min=0)
+        gathered_ids = token_ids[safe]
+        gathered_lp = logprobs[safe]
+        gathered_lp = gathered_lp.masked_fill(~valid_d.unsqueeze(-1), float("-inf"))
+        selected = _select_reference(
+            gathered_ids,
+            gathered_lp,
+            valid_d,
+            cum_d,
+            _h2d(width, device, pin),
+            _h2d(eos_ids, device, pin),
+            _h2d(eos_ok, device, pin),
+            _h2d(generated_before, device, pin),
+            _h2d(max_tokens, device, pin),
+            _h2d(patience, device, pin),
+            _h2d(existing, device, pin),
+            _h2d(ignore, device, pin),
+            max_width=max_width,
+        )
     selected.group_ids = [group.request_id for group in groups]
     selected.generations = [group.generation for group in groups]
     return selected
+
+
+def _select_fused_local(
+    token_ids: torch.Tensor,
+    logprobs: torch.Tensor,
+    parent_valid: torch.Tensor,
+    parent_cum: torch.Tensor,
+    width: torch.Tensor,
+    eos_ids: torch.Tensor,
+    eos_valid: torch.Tensor,
+    generated_before: torch.Tensor,
+    max_tokens: torch.Tensor,
+    patience: torch.Tensor,
+    existing_finished: torch.Tensor,
+    ignore_eos: torch.Tensor,
+    *,
+    max_width: int,
+) -> BeamSelectGpu:
+    """Fused step for an already gathered ``[groups, parents, cols]`` table."""
+    from vllm.v1.core.sched.beam_select_triton import launch_fused_beam_select
+
+    group_count, parents, _cols = token_ids.shape
+    device = token_ids.device
+    rows = torch.arange(group_count * parents, device=device, dtype=torch.int32)
+    src = rows.reshape(group_count, parents)
+    src = src.masked_fill(~parent_valid.to(device), -1)
+    return launch_fused_beam_select(
+        token_ids.reshape(group_count * parents, -1),
+        logprobs.reshape(group_count * parents, -1),
+        src,
+        parent_cum,
+        width.to(torch.int32),
+        eos_ids,
+        eos_valid.to(torch.int32),
+        generated_before.to(torch.int32),
+        max_tokens.to(torch.int32),
+        patience.to(torch.float64),
+        existing_finished.to(torch.int32),
+        ignore_eos.to(torch.int32),
+        max_width=max_width,
+    )
+
+
+def _select_reference(
+    token_ids: torch.Tensor,
+    logprobs: torch.Tensor,
+    parent_valid: torch.Tensor,
+    parent_cum: torch.Tensor,
+    width: torch.Tensor,
+    eos_ids: torch.Tensor,
+    eos_valid: torch.Tensor,
+    generated_before: torch.Tensor,
+    max_tokens: torch.Tensor,
+    patience: torch.Tensor,
+    existing_finished: torch.Tensor,
+    ignore_eos: torch.Tensor,
+    *,
+    max_width: int,
+) -> BeamSelectGpu:
+    """Host ``select_beams``, one group at a time. No GPU launches."""
+    from vllm.v1.core.sched.beam import select_beams
+
+    group_count = token_ids.shape[0]
+    parents = token_ids.shape[1] if token_ids.ndim == 3 else 0
+    cols = token_ids.shape[-1] if token_ids.ndim == 3 else 0
+    device = token_ids.device
+    if group_count == 0 or max_width < 1 or cols == 0 or parents == 0:
+        empty = _empty(group_count, max(max_width, 1), device)
+        empty.group_ids = []
+        return empty
+
+    ids = token_ids.detach().to("cpu").tolist()
+    scores = logprobs.detach().to("cpu").tolist()
+    valid = parent_valid.detach().to("cpu").tolist()
+    cums = parent_cum.detach().to("cpu").tolist()
+    widths = [int(item) for item in width.detach().to("cpu").tolist()]
+    eos = eos_ids.detach().to("cpu").tolist()
+    eos_ok = eos_valid.detach().to("cpu").tolist()
+    before = [int(item) for item in generated_before.detach().to("cpu").tolist()]
+    limits = [int(item) for item in max_tokens.detach().to("cpu").tolist()]
+    waits = patience.detach().to("cpu").tolist()
+    have = [int(item) for item in existing_finished.detach().to("cpu").tolist()]
+    skip_eos = [bool(item) for item in ignore_eos.detach().to("cpu").tolist()]
+
+    live_parent = torch.zeros(group_count, max_width, dtype=torch.long)
+    live_token = torch.zeros(group_count, max_width, dtype=torch.long)
+    live_cum = torch.zeros(group_count, max_width, dtype=torch.float64)
+    live_ok = torch.zeros(group_count, max_width, dtype=torch.bool)
+    fin_parent = torch.zeros(group_count, max_width, dtype=torch.long)
+    fin_token = torch.zeros(group_count, max_width, dtype=torch.long)
+    fin_cum = torch.zeros(group_count, max_width, dtype=torch.float64)
+    fin_ok = torch.zeros(group_count, max_width, dtype=torch.bool)
+    fin_stop = torch.zeros(group_count, max_width, dtype=torch.bool)
+    stopped = torch.zeros(group_count, dtype=torch.bool)
+
+    for group in range(group_count):
+        rows: list[list[tuple[int, float]]] = []
+        row_cums: list[float] = []
+        row_tokens: list[list[int]] = []
+        for parent in range(parents):
+            row_tokens.append([])
+            if not valid[group][parent]:
+                rows.append([])
+                row_cums.append(0.0)
+                continue
+            pairs = [
+                (int(ids[group][parent][col]), float(scores[group][parent][col]))
+                for col in range(cols)
+            ]
+            rows.append(pairs)
+            row_cums.append(float(cums[group][parent]))
+        eos_set = {
+            int(eos[group][index]) for index, ok in enumerate(eos_ok[group]) if ok
+        }
+        result = select_beams(
+            rows,
+            row_tokens,
+            row_cums,
+            beam_width=widths[group],
+            eos_token_ids=eos_set,
+            generated_before=before[group],
+            max_tokens=limits[group],
+            patience=float(waits[group]),
+            existing_finished=have[group],
+            ignore_eos=skip_eos[group],
+        )
+        for index, choice in enumerate(result.live):
+            live_parent[group, index] = choice.parent_index
+            live_token[group, index] = choice.tokens[-1]
+            live_cum[group, index] = choice.cum_logprob
+            live_ok[group, index] = True
+        for index, hyp in enumerate(result.finished):
+            # Finished hypotheses do not carry a parent index. ``_finished_parents``
+            # replays the merge so the device tensor can.
+            fin_token[group, index] = hyp.tokens[-1]
+            fin_cum[group, index] = hyp.cum_logprob
+            fin_stop[group, index] = hyp.finish_reason == "stop"
+            fin_ok[group, index] = True
+        parents_for_finished = _finished_parents(
+            rows,
+            row_cums,
+            beam_width=widths[group],
+            eos_token_ids=eos_set,
+            generated_before=before[group],
+            max_tokens=limits[group],
+            ignore_eos=skip_eos[group],
+        )
+        for index, parent_index in enumerate(parents_for_finished):
+            fin_parent[group, index] = parent_index
+        stopped[group] = result.stop
+
+    def move(tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.device == device:
+            return tensor
+        return tensor.to(device)
+
+    return BeamSelectGpu(
+        [],
+        move(live_parent),
+        move(live_token),
+        move(live_cum),
+        move(live_ok),
+        move(fin_parent),
+        move(fin_token),
+        move(fin_cum),
+        move(fin_ok),
+        move(fin_stop),
+        move(stopped),
+        [],
+    )
+
+
+def _finished_parents(
+    rows: list[list[tuple[int, float]]],
+    row_cums: list[float],
+    *,
+    beam_width: int,
+    eos_token_ids: set[int],
+    generated_before: int,
+    max_tokens: int,
+    ignore_eos: bool,
+) -> list[int]:
+    """Parent slot of each finished hypothesis, in ``select_beams`` order."""
+    is_last = generated_before + 1 >= max_tokens
+    expanded = rows[:1] if generated_before == 0 else rows
+    merged: list[tuple[float, int, int]] = []
+    for beam_index, pairs in enumerate(expanded):
+        seen: set[int] = set()
+        for token_id, logprob in pairs:
+            if token_id in seen or not math.isfinite(logprob):
+                continue
+            seen.add(token_id)
+            merged.append((row_cums[beam_index] + logprob, beam_index, token_id))
+    merged.sort(key=lambda item: (-item[0], item[1], item[2]))
+    merged = merged[: beam_width * 2]
+    parents: list[int] = []
+    for cum, parent_index, token_id in merged[:beam_width]:
+        del cum
+        is_eos = token_id in eos_token_ids and not ignore_eos
+        if is_eos or is_last:
+            parents.append(parent_index)
+    return parents
 
 
 def _h2d(tensor: torch.Tensor, device: torch.device, pin: bool) -> torch.Tensor:
@@ -447,26 +566,6 @@ def _h2d(tensor: torch.Tensor, device: torch.device, pin: bool) -> torch.Tensor:
     if pin and not tensor.is_pinned():
         tensor = tensor.pin_memory()
     return tensor.to(device, non_blocking=pin)
-
-
-def _stable_reorder(
-    values: torch.Tensor, order: torch.Tensor, *, descending: bool
-) -> torch.Tensor:
-    gathered = values.gather(1, order)
-    perm = gathered.argsort(dim=1, descending=descending, stable=True)
-    return order.gather(1, perm)
-
-
-def _write_slot(
-    dest: torch.Tensor,
-    value: torch.Tensor,
-    count: torch.Tensor,
-    do: torch.Tensor,
-) -> torch.Tensor:
-    width = dest.shape[1]
-    slot = count.unsqueeze(1) == torch.arange(width, device=dest.device)
-    take = do.unsqueeze(1) & slot & (count.unsqueeze(1) < width)
-    return torch.where(take, value.unsqueeze(1), dest)
 
 
 def _empty(group_count: int, width: int, device: torch.device) -> BeamSelectGpu:

@@ -338,6 +338,153 @@ def test_device_selection_matches_cpu_on_the_hand_cases():
         _device_matches_cpu(rows, parents, cums, **kwargs)
 
 
+def test_fused_kernel_matches_cpu_on_random_logprobs(monkeypatch):
+    """The Triton step matches ``select_beams`` on ties, EOS, and random rows.
+
+    ``TRITON_INTERPRET`` runs the kernel on this CPU. Scores are float64, so
+    the joint logprob has to match exactly, not just the chosen tokens.
+    """
+    monkeypatch.setenv("TRITON_INTERPRET", "1")
+    cases = [
+        (
+            [[(4, -0.25), (EOS, -1.0)], [(2, -0.25), (8, -0.25)]],
+            [[1], [2]],
+            [0.0, 0.0],
+            dict(
+                beam_width=2,
+                eos_token_ids={EOS},
+                generated_before=1,
+                max_tokens=6,
+                patience=2.0,
+                existing_finished=0,
+            ),
+        ),
+        (
+            [[(EOS, -0.2), (3, -0.2)], [(1, -0.2), (EOS, -0.5)]],
+            [[1], [2]],
+            [0.0, 0.0],
+            dict(
+                beam_width=2,
+                eos_token_ids={EOS},
+                generated_before=1,
+                max_tokens=6,
+                patience=2.0,
+                existing_finished=0,
+            ),
+        ),
+        (
+            [[(1, float("-inf")), (1, -0.2), (2, -0.3)]],
+            [[9]],
+            [0.0],
+            dict(
+                beam_width=1,
+                eos_token_ids={EOS},
+                generated_before=1,
+                max_tokens=4,
+                patience=0.5,
+                existing_finished=0,
+            ),
+        ),
+        (
+            [[(EOS, -0.1), (5, -0.4)], [(6, -0.2), (7, -0.3)]],
+            [[10], [20]],
+            [0.0, 0.0],
+            dict(
+                beam_width=2,
+                eos_token_ids={EOS},
+                generated_before=1,
+                max_tokens=5,
+                patience=1.5,
+                existing_finished=0,
+                ignore_eos=True,
+            ),
+        ),
+    ]
+    for rows, parents, cums, kwargs in cases:
+        _fused_matches_cpu(rows, parents, cums, **kwargs)
+
+    rng = random.Random(2)
+    for _ in range(24):
+        width = rng.randint(1, 4)
+        n_parents = 1 if rng.random() < 0.5 else width
+        generated_before = rng.randint(0, 6)
+        if generated_before == 0:
+            n_parents = 1
+        vocab = rng.randint(3, 8)
+        rows = []
+        for _parent in range(n_parents):
+            tokens = rng.sample(range(vocab), k=min(vocab, rng.randint(1, vocab)))
+            pairs = [(token, rng.uniform(-3.0, 0.0)) for token in tokens]
+            if pairs and rng.random() < 0.5:
+                pairs.append((pairs[0][0], pairs[0][1]))
+            if rng.random() < 0.4:
+                pairs.append((EOS, rng.uniform(-2.0, 0.0)))
+            if rng.random() < 0.2:
+                pairs.append((rng.randrange(vocab), float("nan")))
+            rows.append(pairs)
+        parents = [[rng.randint(1, 5) for _ in range(generated_before)] for _ in rows]
+        cums = [rng.uniform(-2.0, 0.0) for _ in rows]
+        if len(rows) > 1 and rows[0] and rows[1]:
+            rows[1][0] = (rows[1][0][0], rows[0][0][1] + cums[0] - cums[1])
+        kwargs = dict(
+            beam_width=width,
+            eos_token_ids={EOS},
+            generated_before=generated_before,
+            max_tokens=generated_before + rng.randint(1, 4),
+            patience=rng.choice([0.5, 1.0, 1.5, math.inf]),
+            existing_finished=rng.randint(0, width),
+            ignore_eos=rng.random() < 0.2,
+        )
+        _fused_matches_cpu(rows, parents, cums, **kwargs)
+
+
+def _fused_matches_cpu(rows, parents, cums, **kwargs) -> None:
+    import torch
+
+    from vllm.v1.core.sched.beam_select import (
+        BeamSelectGroupPlan,
+        BeamSelectPlan,
+        select_plan_on_device,
+    )
+
+    width = kwargs["beam_width"]
+    slots = tuple(f"p{i}" for i in range(len(rows)))
+    plan = BeamSelectPlan(
+        (
+            BeamSelectGroupPlan(
+                request_id="group",
+                width=width,
+                generated_before=kwargs["generated_before"],
+                max_tokens=kwargs["max_tokens"],
+                patience=kwargs["patience"],
+                existing_finished=kwargs["existing_finished"],
+                ignore_eos=kwargs.get("ignore_eos", False),
+                eos_token_ids=tuple(sorted(kwargs["eos_token_ids"])),
+                slots=slots,
+                cum_logprobs=tuple(cums),
+            ),
+        )
+    )
+    cols = max(len(row) for row in rows)
+    token_ids = torch.zeros(len(rows), cols, dtype=torch.long)
+    logprobs = torch.full((len(rows), cols), float("-inf"), dtype=torch.float64)
+    for index, row in enumerate(rows):
+        for col, (token, score) in enumerate(row):
+            token_ids[index, col] = token
+            logprobs[index, col] = score
+    selected = select_plan_on_device(plan, token_ids, logprobs, list(slots))
+    assert selected is not None
+    step = selected.to_results()["group"].to_step(parents)
+    cpu = select_beams(rows, parents, cums, **kwargs)
+    assert step.stop is cpu.stop
+    assert [(c.tokens, c.parent_index, c.cum_logprob) for c in step.live] == [
+        (c.tokens, c.parent_index, c.cum_logprob) for c in cpu.live
+    ]
+    assert [(h.tokens, h.finish_reason, h.cum_logprob) for h in step.finished] == [
+        (h.tokens, h.finish_reason, h.cum_logprob) for h in cpu.finished
+    ]
+
+
 def test_device_selection_matches_cpu_on_random_steps():
     rng = random.Random(1)
     for _ in range(80):
