@@ -133,6 +133,14 @@ class LogitsProcessor(ABC):
         """
         return True
 
+    def on_slot_reassigned(self, req_idx: int) -> None:  # noqa: B027
+        """A beam search step replaced this slot's token row.
+
+        The slot index is unchanged. Per-slot state that was derived from the
+        old tokens (other than ``add_request`` config) should be rebuilt.
+        The default is a no-op; stateless processors do not care.
+        """
+
     def apply_staged_writes(self) -> None:  # noqa: B027
         """Flush any host-side writes staged by `add_request()` to the device.
 

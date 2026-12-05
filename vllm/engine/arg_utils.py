@@ -841,6 +841,10 @@ class EngineArgs:
     """Custom logitproc types"""
 
     async_scheduling: bool | None = SchedulerConfig.async_scheduling
+    beam_search_impl: str = os.environ.get("VLLM_BEAM_SEARCH_IMPL", "frontend")
+    """``frontend`` (default) or ``engine``. ``engine`` runs beam search inside
+    the scheduler so encoder-decoder beams share one encoder pass. Also
+    ``VLLM_BEAM_SEARCH_IMPL``."""
     async_scheduling_depth: int = SchedulerConfig.async_scheduling_depth
 
     stream_interval: int = SchedulerConfig.stream_interval
@@ -1847,6 +1851,16 @@ class EngineArgs:
             "--async-scheduling", **scheduler_kwargs["async_scheduling"]
         )
         scheduler_group.add_argument(
+            "--beam-search-impl",
+            type=str,
+            choices=["frontend", "engine"],
+            default=os.environ.get("VLLM_BEAM_SEARCH_IMPL", "frontend"),
+            help="Beam search implementation. 'frontend' issues one request "
+            "per beam. 'engine' keeps sibling beams in the scheduler, runs "
+            "the encoder once, and forks decoder KV. "
+            "Env: VLLM_BEAM_SEARCH_IMPL.",
+        )
+        scheduler_group.add_argument(
             "--async-scheduling-depth", **scheduler_kwargs["async_scheduling_depth"]
         )
         scheduler_group.add_argument(
@@ -2280,6 +2294,28 @@ class EngineArgs:
             config = dataclasses.replace(config, log_level=self.log_level)
         return config
 
+    def _apply_engine_beam_defaults(self) -> None:
+        """Engine beam search scores processed logprobs.
+
+        Beam rows are not given async-scheduling placeholders: the next token
+        is chosen from this step's logprobs, so that row waits until selection
+        runs. Other requests on the engine still overlap. Scores are taken
+        after logits processors and penalties (``processed_logprobs``).
+        """
+        if self.beam_search_impl not in ("frontend", "engine"):
+            raise ValueError(
+                f"beam_search_impl must be 'frontend' or 'engine', "
+                f"got {self.beam_search_impl!r}."
+            )
+        if self.beam_search_impl != "engine":
+            return
+        if self.logprobs_mode in (None, "raw_logprobs"):
+            logger.warning(
+                "Engine beam search scores processed logprobs (after logits "
+                "processors and penalties)."
+            )
+            self.logprobs_mode = "processed_logprobs"
+
     def create_engine_config(
         self,
         usage_context: UsageContext | None = None,
@@ -2289,6 +2325,7 @@ class EngineArgs:
 
         NOTE: If VllmConfig is incompatible, we raise an error.
         """
+        self._apply_engine_beam_defaults()
         logging_config = self.create_logging_config()
         configure_logging_if_needed(logging_config)
 
@@ -2734,6 +2771,7 @@ class EngineArgs:
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,
+            beam_search_impl=self.beam_search_impl,  # type: ignore[arg-type]
             async_scheduling_depth=self.async_scheduling_depth,
             stream_interval=self.stream_interval,
         )

@@ -739,6 +739,84 @@ class SingleTypeKVCacheManager(ABC):
         # Free blocks in reverse order so that the tail blocks are freed first.
         self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
 
+    def move_request_blocks(self, src_id: str, dst_id: str) -> None:
+        """Reattach ``src_id``'s block list to ``dst_id`` without copying.
+
+        Used when a beam slot is overwritten but another beam still has to
+        fork from the blocks it currently holds. No block is a copy source
+        and a copy destination in the same step.
+        """
+        if dst_id in self.req_to_blocks:
+            self.free(dst_id)
+        self.req_to_blocks[dst_id] = self.req_to_blocks.pop(src_id, [])
+        cached = self.num_cached_block.pop(src_id, None)
+        if cached is not None:
+            self.num_cached_block[dst_id] = cached
+
+    def share_block_table(self, src_id: str, dst_id: str) -> None:
+        """Point ``dst_id`` at ``src_id``'s blocks, incrementing refcounts.
+
+        Cross-attention tables are shared whole: every beam reads the same
+        encoder states and none of them append decoder tokens there.
+        """
+        if dst_id in self.req_to_blocks:
+            self.free(dst_id)
+        shared: list[KVCacheBlock] = []
+        for block in self.req_to_blocks.get(src_id, []):
+            if not block.is_null:
+                self.block_pool.touch([block])
+            shared.append(block)
+        self.req_to_blocks[dst_id] = shared
+        if src_id in self.num_cached_block:
+            self.num_cached_block[dst_id] = self.num_cached_block[src_id]
+
+    def fork_block_table(self, src_id: str, dst_id: str, num_tokens: int) -> None:
+        """Share full blocks and copy the last partial block onto ``dst_id``.
+
+        ``num_tokens`` is how much of ``src_id`` already has KV. The copied
+        block is registered as a copy-on-write so the worker copies it before
+        the next forward writes a new token into either beam.
+        """
+        if dst_id in self.req_to_blocks:
+            self.free(dst_id)
+        src_blocks = self.req_to_blocks.get(src_id, [])
+        n_full = num_tokens // self.block_size
+        # Fail before touching source refs. A raise after ``touch`` would leak
+        # refcounts and, if it escaped the scheduler, kill the engine.
+        if self.copies_for_fork(src_id, num_tokens) and (
+            self.block_pool.get_num_free_blocks() < 1
+        ):
+            raise ValueError("Cannot get 1 free blocks from the pool")
+        forked: list[KVCacheBlock] = []
+        for block in src_blocks[:n_full]:
+            if not block.is_null:
+                self.block_pool.touch([block])
+            forked.append(block)
+        if num_tokens % self.block_size and n_full < len(src_blocks):
+            source = src_blocks[n_full]
+            copied = self.block_pool.get_new_blocks(1)[0]
+            # Extra ref until the worker has copied, matching ``_apply_cow``.
+            copied.ref_cnt += 1
+            if not source.is_null:
+                self.block_pool.touch([source])
+            self._pending_cow_copies.append((source, copied))
+            if self._record_new_block_ids:
+                self.new_block_ids.append(copied.block_id)
+            forked.append(copied)
+        self.req_to_blocks[dst_id] = forked
+        self.num_cached_block[dst_id] = n_full
+
+    def copies_for_fork(self, src_id: str, num_tokens: int) -> int:
+        """How many new blocks a fork of ``src_id`` allocates.
+
+        Full blocks are shared. Only a partial tail needs a free block.
+        """
+        src_blocks = self.req_to_blocks.get(src_id, [])
+        n_full = num_tokens // self.block_size
+        if num_tokens % self.block_size and n_full < len(src_blocks):
+            return 1
+        return 0
+
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache blocks that are only retained once the request is freed."""
         return None
@@ -2872,6 +2950,10 @@ class MambaManager(SingleTypeKVCacheManager):
 
 class CrossAttentionManager(SingleTypeKVCacheManager):
     """Manager for cross-attention KV cache in encoder-decoder models."""
+
+    def copies_for_fork(self, src_id: str, num_tokens: int) -> int:
+        # The encoder table is aliased, not copied.
+        return 0
 
     @classmethod
     def max_allocated_blocks_per_request(

@@ -206,6 +206,25 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 logger = init_logger(__name__)
 
 
+def assign_last_sampled_tokens(
+    last_sampled_tokens: torch.Tensor,
+    slots: list[int],
+    last_tokens: list[int],
+) -> None:
+    """Write the beam-selected token into the decode input buffer.
+
+    ``combine_sampled_and_draft_tokens`` copies ``last_sampled_tokens[slot]``
+    into the next input id. After a fork that buffer still holds the slot's
+    previous argmax unless it is overwritten with the selected token.
+    """
+    if not slots:
+        return
+    device = last_sampled_tokens.device
+    last_sampled_tokens[torch.tensor(slots, dtype=torch.int64, device=device), 0] = (
+        torch.tensor(last_tokens, dtype=torch.int64, device=device)
+    )
+
+
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
@@ -1370,7 +1389,80 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.sampler is not None:
                 self.sampler.apply_staged_writes()
 
+    def _apply_beam_reassigns(self, reassigns: list) -> None:
+        """Point a beam slot at its new token row and forked block table.
+
+        The block ids are the table from fork time. ``update_requests`` then
+        appends only the blocks allocated for this step, so a block is not
+        recorded twice. ``prefill_len`` stays at the original prompt so later
+        steps remain decode-graph eligible; penalties are recounted with a
+        temporary end at the full sequence.
+        """
+        if not reassigns:
+            return
+        from vllm.v1.worker.gpu.sample.penalties import bincount
+
+        penalty_slots: list[int] = []
+        last_tokens: list[int] = []
+        seq_lens: list[int] = []
+        prompt_lens: list[int] = []
+        for reassign in reassigns:
+            req_index = self.req_states.req_id_to_index.get(reassign.req_id)
+            if req_index is None:
+                continue
+            token_ids = reassign.token_ids
+            self.req_states.all_token_ids.stage_write(req_index, 0, token_ids)
+            self.req_states.total_len.stage_write_elem(req_index, len(token_ids))
+            self.req_states.num_computed_tokens.stage_write_elem(
+                req_index, reassign.num_computed_tokens
+            )
+            self.req_states.num_computed_tokens_np[req_index] = (
+                reassign.num_computed_tokens
+            )
+            self.block_tables.append_block_ids(
+                req_index, reassign.block_ids, overwrite=True
+            )
+            prompt_len = int(self.req_states.prompt_len.np[req_index])
+            self.req_states.prefill_len.np[req_index] = len(token_ids)
+            penalty_slots.append(req_index)
+            seq_lens.append(len(token_ids))
+            prompt_lens.append(prompt_len)
+            if self.sampler is not None:
+                for processor in self.sampler.logits_processors:
+                    processor.on_slot_reassigned(req_index)
+            # Decode rows read this buffer, not all_token_ids. Leaving the
+            # slot's previous argmax here makes the next step condition on
+            # the wrong token (whisper-tiny first diverges at step 3).
+            last_tokens.append(int(token_ids[-1]))
+
+        if not penalty_slots:
+            return
+        assign_last_sampled_tokens(
+            self.req_states.last_sampled_tokens, penalty_slots, last_tokens
+        )
+        self.req_states.prefill_len.copy_to_uva()
+        self.req_states.apply_staged_writes()
+        if self.sampler is not None and self.is_last_pp_rank:
+            counts = self.sampler.penalties_state.output_bin_counts
+            mask = self.sampler.penalties_state.prompt_bin_mask
+            # The kernel reads this asynchronously. A snapshot keeps the
+            # full-sequence lengths after prefill_len is restored below.
+            prefill_for_counts = self.req_states.prefill_len.gpu.clone()
+            bincount(
+                async_tensor_h2d(penalty_slots, dtype=torch.int64, device=self.device),
+                self.req_states.all_token_ids.gpu,
+                self.req_states.prompt_len.gpu,
+                prefill_for_counts,
+                mask,
+                counts,
+                max(seq_lens),
+            )
+        for req_index, prompt_len in zip(penalty_slots, prompt_lens):
+            self.req_states.prefill_len.np[req_index] = prompt_len
+        self.req_states.prefill_len.copy_to_uva()
+
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
+        self._apply_beam_reassigns(scheduler_output.beam_reassigns)
         # Add new blocks and update num_computed_tokens for the existing requests.
         reqs = scheduler_output.scheduled_cached_reqs
         num_computed_tokens_np = self.req_states.num_computed_tokens_np
@@ -1817,6 +1909,37 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert sampler_output is not None
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
 
+    def _select_scheduled_beams(
+        self, sampler_output: SamplerOutput, req_ids: list[str]
+    ):
+        plan = getattr(self, "_pending_beam_select", None)
+        self._pending_beam_select = None
+        if plan is None:
+            return None
+        logprobs = sampler_output.logprobs_tensors
+        if (
+            logprobs is None
+            or logprobs.cu_num_generated_tokens is not None
+            or logprobs.cu_num_generated_tokens_tensor is not None
+        ):
+            return None
+        from vllm.v1.core.sched.beam_select import select_plan_on_device
+
+        return select_plan_on_device(
+            plan, logprobs.logprob_token_ids, logprobs.logprobs, req_ids
+        )
+
+    def _collect_logits_processor_failures(self, req_ids: list[str]) -> dict[str, str]:
+        if self.sampler is None:
+            return {}
+        from vllm.model_executor.models.whisper_logits import (
+            collect_logits_processor_failures,
+        )
+
+        return collect_logits_processor_failures(
+            self.sampler.logits_processors, req_ids
+        )
+
     def postprocess_sampled(
         self,
         idx_mapping: torch.Tensor,  # May include -1 for masked entries
@@ -1872,6 +1995,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        self._pending_beam_select = (
+            None if dummy_run else getattr(scheduler_output, "beam_select", None)
+        )
         if not dummy_run:
             self.draft_tokens_handler.begin_step(scheduler_output)
             # Update the request states.
@@ -2338,6 +2464,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        beam_select_gpu = self._select_scheduled_beams(
+            sampler_output, input_batch.req_ids
+        )
+        logits_processor_errors = self._collect_logits_processor_failures(
+            input_batch.req_ids
+        )
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2373,6 +2505,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
             cudagraph_stats=cudagraph_stats,
+            logits_processor_errors=logits_processor_errors or None,
         )
         pending_aux_output = None
         if self.aux_output_connector is not None:
@@ -2393,6 +2526,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
+            beam_select_gpu=beam_select_gpu,
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.

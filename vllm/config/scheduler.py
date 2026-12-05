@@ -272,6 +272,16 @@ class SchedulerConfig:
     no benefit. It also means the per-request cache probe is skipped entirely
     while the cache is roomy. Set to 0.0 to reorder on every step."""
 
+    beam_search_impl: Literal["frontend", "engine"] = "frontend"
+    """How ``SamplingParams.beam_width`` is executed.
+
+    - "frontend" (default): the existing client loop, one request per beam.
+    - "engine": one group of sibling sequences. The encoder runs once and
+      decoder KV blocks are forked. Beam rows wait for the sampled logprobs
+      before their next token is scheduled; other requests keep async
+      scheduling. Set ``VLLM_BEAM_SEARCH_IMPL=engine`` to change the default.
+    """
+
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to
     avoid gaps in GPU utilization, leading to better latency and throughput.
@@ -357,6 +367,7 @@ class SchedulerConfig:
             "is_multimodal_model",
             "max_num_encoder_input_tokens",
             "encoder_cache_size",
+            "beam_search_impl",
             "policy",
             "disable_chunked_mm_input",
             "scheduler_cls",

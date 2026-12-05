@@ -653,6 +653,18 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 counter_corrupted_requests, per_engine_labelvalues
             )
 
+        counter_logits_processor_failures = self._counter_cls(
+            name="vllm:logits_processor_failures",
+            documentation=(
+                "Requests finished with an error because a logits processor "
+                "failed for that request."
+            ),
+            labelnames=labelnames,
+        )
+        self.counter_logits_processor_failures = create_metric_per_engine(
+            counter_logits_processor_failures, per_engine_labelvalues
+        )
+
         if vllm_config.watermark_config is not None:
             counter_watermark_requests = self._counter_cls(
                 name="vllm:watermark_requests",
@@ -1160,6 +1172,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         if scheduler_stats is not None:
             self.counter_num_preempted_reqs[engine_idx].inc(
                 scheduler_stats.num_preempted_reqs
+            )
+            self.counter_logits_processor_failures[engine_idx].inc(
+                scheduler_stats.num_logits_processor_failures
             )
             self.gauge_scheduler_running[engine_idx].set(
                 scheduler_stats.num_running_reqs

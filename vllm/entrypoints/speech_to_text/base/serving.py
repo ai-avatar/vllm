@@ -160,6 +160,14 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         model_cls = get_model_cls(self.model_config)
         return cast(type[SupportsTranscription], model_cls)
 
+    def _engine_beam_search(self) -> bool:
+        config = getattr(self.engine_client, "vllm_config", None)
+        if config is None:
+            return False
+        return getattr(config.scheduler_config, "beam_search_impl", "frontend") == (
+            "engine"
+        )
+
     def shutdown(self) -> None:
         self._preprocess_executor.shutdown(wait=False)
 
@@ -528,7 +536,18 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             self.default_sampling_params if is_chunked else {},
         )
 
-        if request.use_beam_search:
+        if request.use_beam_search and self._engine_beam_search():
+            # One generate() call. The scheduler expands it into a beam group.
+            sampling_params = request.to_sampling_params(
+                max_tokens, self.default_sampling_params
+            )
+            width = request.n if request.n is not None else 1
+            sampling_params.n = 1
+            sampling_params.beam_width = width
+            sampling_params.length_penalty = request.length_penalty
+            sampling_params.beam_patience = 1.0
+            sampling_params._verify_args()
+        elif request.use_beam_search:
             sampling_params = request.to_beam_search_params(
                 max_tokens, self.default_sampling_params
             )

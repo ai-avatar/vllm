@@ -16,6 +16,7 @@ from vllm.renderers import BaseRenderer
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.utils import random_uuid
 from vllm.utils.async_utils import collect_from_async_generator
+from vllm.v1.core.sched.beam import select_beams
 
 from .utils import (
     BeamSearchSequence,
@@ -29,6 +30,134 @@ class BeamSearchOnlineMixin(ABC):
 
     renderer: BaseRenderer
     engine_client: EngineClient
+
+    async def _generate_beam_step(
+        self,
+        beams: list[BeamSearchSequence],
+        sampling_params: SamplingParams,
+        request_id: str,
+        *,
+        trace_headers: Mapping[str, str] | None,
+        session_id: str | None,
+        priority: int,
+        data_parallel_rank: int | None,
+    ) -> list[RequestOutput]:
+        """Run one token for every beam. One engine step when the client can batch."""
+        request_id_batch = f"{request_id}-{random_uuid()}"
+        prompts = [beam.get_prompt() for beam in beams]
+        ids = [f"{request_id_batch}-beam-{i}" for i in range(len(beams))]
+        add_requests = getattr(self.engine_client, "add_requests", None)
+        lora = beams[0].lora_request
+        same_lora = all(beam.lora_request == lora for beam in beams)
+        if add_requests is not None and len(beams) > 1 and same_lora:
+            queues = await add_requests(
+                list(zip(ids, prompts, [sampling_params] * len(beams))),
+                lora_request=lora,
+                trace_headers=trace_headers,
+                priority=priority,
+                data_parallel_rank=data_parallel_rank,
+                session_id=session_id,
+            )
+
+            async def drain(queue) -> RequestOutput:
+                finished = False
+                out: RequestOutput | None = None
+                while not finished:
+                    out = queue.get_nowait() or await queue.get()
+                    finished = out.finished
+                assert out is not None
+                return out
+
+            return list(await asyncio.gather(*(drain(queue) for queue in queues)))
+
+        tasks = [
+            asyncio.create_task(
+                collect_from_async_generator(
+                    self.engine_client.generate(
+                        prompt,
+                        sampling_params,
+                        req_id,
+                        lora_request=beam.lora_request,
+                        trace_headers=trace_headers,
+                        session_id=session_id,
+                        priority=priority,
+                        data_parallel_rank=data_parallel_rank,
+                    )
+                )
+            )
+            for beam, prompt, req_id in zip(beams, prompts, ids)
+        ]
+        return [item[0] for item in await asyncio.gather(*tasks)]
+
+    def _advance_ct2_beams(
+        self,
+        all_beams: list[BeamSearchSequence],
+        output: list[RequestOutput],
+        prompt: EngineInput,
+        tokenized_length: int,
+        beam_width: int,
+        eos_token_ids: set[int],
+        step: int,
+        max_tokens: int,
+        params: BeamSearchParams,
+        completed: list[BeamSearchSequence],
+        allowed: set[int] | None,
+        ignore_eos: bool,
+        include_stop_str_in_output: bool,
+    ) -> tuple[list[BeamSearchSequence], bool]:
+        per_beam: list[list[tuple[int, float]]] = []
+        for result in output:
+            row = {}
+            if result.outputs[0].logprobs is not None:
+                row = result.outputs[0].logprobs[0]
+            if allowed is not None:
+                row = {token: score for token, score in row.items() if token in allowed}
+            per_beam.append(
+                [(int(token), float(score.logprob)) for token, score in row.items()]
+            )
+        prompt_ids = all_beams[0].tokens[:tokenized_length]
+        selected = select_beams(
+            per_beam,
+            [beam.tokens[tokenized_length:] for beam in all_beams],
+            [beam.cum_logprob for beam in all_beams],
+            beam_width=beam_width,
+            eos_token_ids=set(eos_token_ids),
+            generated_before=step,
+            max_tokens=max_tokens,
+            patience=params.patience,
+            existing_finished=len(completed),
+            ignore_eos=ignore_eos,
+        )
+        eos = set(eos_token_ids)
+        for hyp in selected.finished:
+            tokens = list(hyp.tokens)
+            if tokens and tokens[-1] in eos and not include_stop_str_in_output:
+                tokens = tokens[:-1]
+            completed.append(
+                BeamSearchSequence(
+                    orig_prompt=prompt,
+                    tokens=prompt_ids + tokens,
+                    # One entry per generated token, including EOS, so the
+                    # length penalty matches the historical frontend score.
+                    logprobs=[{}] * len(hyp.tokens),
+                    cum_logprob=hyp.cum_logprob,
+                    finish_reason=hyp.finish_reason,
+                    stop_reason=hyp.tokens[-1] if hyp.finish_reason == "stop" else None,
+                )
+            )
+        new_beams = []
+        for choice in selected.live:
+            parent = all_beams[choice.parent_index]
+            new_beams.append(
+                BeamSearchSequence(
+                    orig_prompt=prompt,
+                    tokens=prompt_ids + list(choice.tokens),
+                    logprobs=parent.logprobs + [{}],
+                    lora_request=parent.lora_request,
+                    cum_logprob=choice.cum_logprob,
+                )
+            )
+        return new_beams, selected.stop
 
     async def beam_search(
         self,
@@ -91,31 +220,16 @@ class BeamSearchOnlineMixin(ABC):
         ]
         completed = []
 
-        for _ in range(max_tokens):
-            tasks = []
-            request_id_batch = f"{request_id}-{random_uuid()}"
-
-            for i, beam in enumerate(all_beams):
-                prompt_item = beam.get_prompt()
-                lora_request_item = beam.lora_request
-                request_id_item = f"{request_id_batch}-beam-{i}"
-                task = asyncio.create_task(
-                    collect_from_async_generator(
-                        self.engine_client.generate(
-                            prompt_item,
-                            sampling_params,
-                            request_id_item,
-                            lora_request=lora_request_item,
-                            trace_headers=trace_headers,
-                            session_id=session_id,
-                            priority=priority,
-                            data_parallel_rank=data_parallel_rank,
-                        )
-                    )
-                )
-                tasks.append(task)
-
-            output = [x[0] for x in await asyncio.gather(*tasks)]
+        for step in range(max_tokens):
+            output = await self._generate_beam_step(
+                all_beams,
+                sampling_params,
+                request_id,
+                trace_headers=trace_headers,
+                session_id=session_id,
+                priority=priority,
+                data_parallel_rank=data_parallel_rank,
+            )
 
             for result in output:
                 # check for error finish reason and abort beam search
@@ -144,6 +258,26 @@ class BeamSearchOnlineMixin(ABC):
                 for beam in all_beams:
                     beam.finish_reason = "abort"
                 break
+
+            if math.isfinite(params.patience):
+                all_beams, done = self._advance_ct2_beams(
+                    all_beams,
+                    output,
+                    prompt,
+                    tokenized_length,
+                    beam_width,
+                    eos_token_ids,
+                    step,
+                    max_tokens,
+                    params,
+                    completed,
+                    allowed,
+                    ignore_eos,
+                    include_stop_str_in_output,
+                )
+                if done or not all_beams:
+                    break
+                continue
 
             candidates = []
             for i, result in enumerate(output):

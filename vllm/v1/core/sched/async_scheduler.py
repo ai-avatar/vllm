@@ -7,6 +7,12 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 
 
+def beam_row_skips_async_placeholder(beam_controller: object, req_id: str) -> bool:
+    """Beam rows wait for this step's logprobs before the next token exists."""
+    owns = getattr(beam_controller, "owns", None)
+    return owns is not None and owns(req_id)
+
+
 class AsyncScheduler(Scheduler):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -29,6 +35,12 @@ class AsyncScheduler(Scheduler):
         for req_id in scheduler_output.num_scheduled_tokens:
             request = self.requests[req_id]
             if request.is_prefill_chunk:
+                continue
+            if beam_row_skips_async_placeholder(self.beam_controller, req_id):
+                # The next beam token is chosen from this step's logprobs.
+                # A placeholder would schedule that token before selection,
+                # and the forward would read the slot's previous sample.
+                # Other requests in the batch still overlap.
                 continue
 
             # The request will generate num_sampled_tokens_per_step new tokens
