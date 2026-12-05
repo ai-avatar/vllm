@@ -37,18 +37,36 @@ def _free_blocks(scheduler) -> int:
     return scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
 
 
-def _beam_params() -> SamplingParams:
+def _beam_params(extra_args: dict | None = None) -> SamplingParams:
     return SamplingParams(
         temperature=0.0,
         max_tokens=MAX_TOKENS,
         beam_width=2,
         length_penalty=1.0,
         beam_patience=1.0,
+        extra_args=extra_args,
     )
 
 
-def _greedy_params() -> SamplingParams:
-    return SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS)
+def _greedy_params(extra_args: dict | None = None) -> SamplingParams:
+    return SamplingParams(
+        temperature=0.0,
+        max_tokens=MAX_TOKENS,
+        extra_args=extra_args,
+    )
+
+
+def _timestamp_extra(tokenizer) -> dict[str, int]:
+    """The token ids the timestamp processor requires before it will run."""
+    no_ts = tokenizer.encode("<|notimestamps|>", add_special_tokens=False)
+    begin = tokenizer.encode("<|0.00|>", add_special_tokens=False)
+    assert len(no_ts) == 1
+    assert len(begin) == 1
+    return {
+        "whisper_no_timestamps_token_id": int(no_ts[0]),
+        "whisper_timestamp_begin": int(begin[0]),
+        "whisper_eos_token_id": int(tokenizer.eos_token_id),
+    }
 
 
 def _prompt():
@@ -196,33 +214,56 @@ def test_beam_timestamp_error_finishes_the_client_request(vllm_runner, monkeypat
             **_runner_kwargs(),
         ) as runner:
             llm = runner.get_llm()
+            extra = _timestamp_extra(llm.get_tokenizer())
             scheduler = _scheduler(llm)
             baseline = _free_blocks(scheduler)
+            # Same timestamp settings as a greedy request the processor accepts.
+            reference = llm.generate([prompt], [_greedy_params(extra)])
+            ref_out = reference[0].outputs[0]
+            assert ref_out.finish_reason in ("stop", "length")
+            assert ref_out.text.strip()
+            assert list(ref_out.token_ids)
+            _assert_clean(scheduler, baseline)
+
             WhisperTimestampLogitsProcessor.fail_beam_requests = True
             failed = llm.generate(
-                [prompt, prompt],
-                [_beam_params(), _greedy_params()],
+                [prompt, prompt, prompt],
+                [
+                    _beam_params(extra),
+                    _greedy_params(extra),
+                    _greedy_params(extra),
+                ],
             )
             beam_out = failed[0].outputs[0]
-            greedy_out = failed[1].outputs[0]
+            others = [item.outputs[0] for item in failed[1:]]
             assert beam_out.finish_reason == "error"
-            assert beam_out.finish_reason != "length"
-            assert greedy_out.finish_reason in ("stop", "length")
-            assert greedy_out.text.strip()
-            assert list(greedy_out.token_ids)
+            assert beam_out.finish_reason != "abort"
+            assert [item.outputs[0].finish_reason for item in failed].count(
+                "error"
+            ) == 1
+            for out in others:
+                assert out.finish_reason in ("stop", "length")
+                assert out.finish_reason != "abort"
+                assert out.text == ref_out.text
+                assert list(out.token_ids) == list(ref_out.token_ids)
             _assert_clean(scheduler, baseline)
     finally:
         WhisperTimestampLogitsProcessor.fail_beam_requests = False
 
 
-def test_low_memory_async_gpu_select_stays_up(vllm_runner, monkeypatch):
-    """KV pressure with async scheduling and device selection does not crash."""
+@pytest.mark.parametrize("gpu_select", ["0", "1"])
+def test_low_memory_async_gpu_select_stays_up(
+    vllm_runner, monkeypatch, gpu_select: str
+):
+    """KV pressure with async scheduling does not crash or abort."""
     _in_process(monkeypatch)
-    monkeypatch.setenv("VLLM_BEAM_GPU_SELECT", "1")
+    monkeypatch.setenv("VLLM_BEAM_GPU_SELECT", gpu_select)
     prompt = _prompt()
+    # One whisper-tiny request needs about 122 blocks, so 48 never starts.
+    # 160 admits one request and cannot hold two beam-2 plus two greedy.
     with vllm_runner(
         MODEL,
-        num_gpu_blocks_override=48,
+        num_gpu_blocks_override=160,
         **_runner_kwargs(),
     ) as runner:
         llm = runner.get_llm()
@@ -235,8 +276,8 @@ def test_low_memory_async_gpu_select_stays_up(vllm_runner, monkeypatch):
         assert len(outputs) == 4
         for item in outputs:
             out = item.outputs[0]
-            assert out.finish_reason in ("stop", "length", "error")
-            if out.finish_reason != "error":
-                assert out.text.strip()
-                assert list(out.token_ids)
+            assert out.finish_reason in ("stop", "length")
+            assert out.finish_reason != "abort"
+            assert out.text.strip()
+            assert list(out.token_ids)
         _assert_clean(scheduler, baseline)
