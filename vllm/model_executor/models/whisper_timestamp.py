@@ -522,23 +522,27 @@ if HAS_TRITON:
         slot = tl.load(slots_ptr + row)
         if tl.load(active_ptr + slot) == 0:
             return
-        begin = tl.load(begin_ptr + slot)
-        no_ts = tl.load(no_ts_ptr + slot)
-        eos = tl.load(eos_ptr + slot)
-        cap = tl.load(cap_ptr + slot)
-        prompt_len = tl.load(prompt_len_ptr + slot)
-        seq_len = tl.load(pos_ptr + row) + 1
+        # Token ids may be int64. Every value that lands in last_ts has to
+        # stay int32, or the loop refuses to compile.
+        begin = tl.load(begin_ptr + slot).to(tl.int32)
+        no_ts = tl.load(no_ts_ptr + slot).to(tl.int32)
+        eos = tl.load(eos_ptr + slot).to(tl.int32)
+        cap = tl.load(cap_ptr + slot).to(tl.int32)
+        prompt_len = tl.load(prompt_len_ptr + slot).to(tl.int32)
+        seq_len = tl.load(pos_ptr + row).to(tl.int32) + 1
         seq_len = tl.minimum(tl.maximum(seq_len, 0), token_width)
         prompt_len = tl.minimum(tl.maximum(prompt_len, 0), token_width)
         token_row = token_ptr + slot * token_stride
         last_prompt_idx = tl.maximum(prompt_len - 1, 0)
-        prompt_last = tl.load(token_row + last_prompt_idx, mask=prompt_len > 0, other=0)
+        prompt_last = tl.load(
+            token_row + last_prompt_idx, mask=prompt_len > 0, other=0
+        ).to(tl.int32)
         prompt_opened = tl.where((prompt_len > 0) & (prompt_last >= begin), 1, 0)
         gen_len = tl.maximum(seq_len - prompt_len, 0)
         end_idx = tl.maximum(seq_len - 1, 0)
         prev_idx = tl.maximum(seq_len - 2, 0)
-        tok_end = tl.load(token_row + end_idx, mask=seq_len > 0, other=0)
-        tok_prev = tl.load(token_row + prev_idx, mask=seq_len > 1, other=0)
+        tok_end = tl.load(token_row + end_idx, mask=seq_len > 0, other=0).to(tl.int32)
+        tok_prev = tl.load(token_row + prev_idx, mask=seq_len > 1, other=0).to(tl.int32)
         last = tl.where(gen_len > 0, tok_end, prompt_last)
         hist_len = gen_len + prompt_opened
         last_was = tl.where((hist_len > 0) & (last >= begin), 1, 0)
@@ -549,7 +553,7 @@ if HAS_TRITON:
         last_ts = 0
         for i in range(HIST):
             in_hist = (i < token_width) & (i >= start) & (i < seq_len)
-            tok = tl.load(token_row + i, mask=in_hist, other=0)
+            tok = tl.load(token_row + i, mask=in_hist, other=0).to(tl.int32)
             is_ts = in_hist & (tok >= begin)
             last_ts = tl.where(is_ts, tok, last_ts)
             any_ts = tl.where(is_ts, 1, any_ts)

@@ -86,8 +86,13 @@ class WhisperTimestampLogitsProcessor(LogitsProcessor):
         # Empty unless a test injects a per-slot failure. The hot path only
         # checks that the set is empty.
         self._fail_slots: set[int] = set()
+        self._beam_slots: set[int] = set()
         self._failures: list[tuple[int, str]] = []
         self.failure_count = 0
+
+    # Tests set this to fail every beam row. Unset, apply does not read it
+    # beyond the boolean check below.
+    fail_beam_requests: bool = False
 
     @classmethod
     def validate_params(cls, sampling_params: SamplingParams) -> None:
@@ -102,6 +107,11 @@ class WhisperTimestampLogitsProcessor(LogitsProcessor):
             _require_int(extra, _MAX_INITIAL)
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
+        width = sampling_params.beam_width or 0
+        if width > 1:
+            self._beam_slots.add(req_idx)
+        else:
+            self._beam_slots.discard(req_idx)
         extra = sampling_params.extra_args or {}
         if _NO_TIMESTAMPS not in extra or _EOS not in extra:
             self._clear_slot(req_idx)
@@ -134,7 +144,9 @@ class WhisperTimestampLogitsProcessor(LogitsProcessor):
         n = self._row_count(logits, ctx)
         if n == 0:
             return logits
-        if self._fail_slots:
+        if self._fail_slots or (
+            type(self).fail_beam_requests and self._beam_failure_in(ctx, n)
+        ):
             return self._apply_isolated(logits, ctx, n)
         if not self._active_np[ctx.idx_mapping_np[:n]].any():
             return logits
@@ -214,7 +226,9 @@ class WhisperTimestampLogitsProcessor(LogitsProcessor):
         """Mask each row on its own. A failed row does not unmask the others."""
         for row in range(n):
             slot = int(ctx.idx_mapping_np[row])
-            if slot in self._fail_slots:
+            if slot in self._fail_slots or (
+                type(self).fail_beam_requests and slot in self._beam_slots
+            ):
                 self._record_failure(
                     row, "injected Whisper timestamp processor failure"
                 )
@@ -257,6 +271,11 @@ class WhisperTimestampLogitsProcessor(LogitsProcessor):
         if np.all(begins == first):
             return first
         return None
+
+    def _beam_failure_in(self, ctx: LogitsContext, n: int) -> bool:
+        if not type(self).fail_beam_requests or n == 0:
+            return False
+        return any(int(ctx.idx_mapping_np[row]) in self._beam_slots for row in range(n))
 
     def _clear_slot(self, req_idx: int) -> None:
         self._active_np[req_idx] = False

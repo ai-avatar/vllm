@@ -61,10 +61,46 @@ class _Sched:
             "C", (), {"model_config": type("M", (), {"max_logprobs": 20})()}
         )()
         self.freed: list[str] = []
+        self.beam_controller: BeamSearchController | None = None
 
     def _free_request(self, request: Request, delay_free_blocks: bool = False) -> None:
         self.freed.append(request.request_id)
         self.requests.pop(request.request_id, None)
+
+    def finish_requests(
+        self,
+        request_ids: str | list[str] | None,
+        finished_status: RequestStatus,
+    ) -> list[Request]:
+        """The subset of Scheduler.finish_requests these tests reach."""
+        assert RequestStatus.is_finished(finished_status)
+        if isinstance(request_ids, str):
+            request_ids = [request_ids]
+        elif request_ids is not None:
+            request_ids = list(request_ids)
+        else:
+            request_ids = list(self.requests)
+        controller = self.beam_controller
+        if controller is not None:
+            request_ids = controller.expand_ids(request_ids)
+        finished: list[Request] = []
+        waiting_to_remove: list[Request] = []
+        for req_id in request_ids:
+            request = self.requests.get(req_id)
+            if request is None or request.is_finished():
+                continue
+            finished.append(request)
+            if request.status == RequestStatus.RUNNING:
+                self.running = [req for req in self.running if req is not request]
+            else:
+                waiting_to_remove.append(request)
+            request.status = finished_status
+            self._free_request(request)
+        if waiting_to_remove:
+            self.waiting.remove_requests(waiting_to_remove)
+        if controller is not None:
+            controller.drop_finished(list(request_ids))
+        return finished
 
 
 def _request(req_id: str, width: int = 2) -> Request:
@@ -92,6 +128,7 @@ def _controller(max_seqs: int = 8) -> tuple[BeamSearchController, _Sched, Reques
     sched.requests["parent"] = parent
     sched.running.append(parent)
     controller = BeamSearchController(sched)
+    sched.beam_controller = controller
     controller.register(parent)
     return controller, sched, parent
 
@@ -236,6 +273,10 @@ class _Wait:
 
     def prepend_request(self, request: Request) -> None:
         self.items.insert(0, request)
+
+    def remove_requests(self, requests: list[Request]) -> None:
+        ids = {req.request_id for req in requests}
+        self.items = [req for req in self.items if req.request_id not in ids]
 
 
 def test_outstanding_child_slots_block_over_admission():
@@ -430,6 +471,7 @@ def test_gpu_select_flag_off_skips_the_plan(monkeypatch):
     planned = controller.plan_select({"parent": 1})
     assert planned is not None
     assert planned.groups[0].request_id == "parent"
+    assert planned.groups[0].generation == 0
 
 
 def test_fork_policy_unset_records_nothing():
@@ -459,3 +501,114 @@ def test_inflight_beam_step_holds_one_phase():
     controller.complete_beam_step(12)
     assert controller.beam_step_in_flight() is False
     assert controller.defer_beam_row("parent") is False
+
+
+def test_stale_gpu_result_is_dropped_after_requeue():
+    from vllm.v1.core.sched.beam_select import DeviceBeamChoice, DeviceBeamStep
+
+    controller, sched, parent = _controller()
+    sched.waiting = _Wait()
+    group = controller.groups["parent"]
+    controller.set_gpu_results(
+        {
+            "parent": DeviceBeamStep(
+                live=[DeviceBeamChoice(0, 7, -0.1)],
+                finished=[],
+                stop=False,
+                generation=group.generation,
+            )
+        }
+    )
+    controller.requeue_group("parent")
+    assert group.generation == 1
+    assert "parent" not in controller._gpu_results
+    # The result was planned against the old group: parent index 1, one slot.
+    stale = DeviceBeamStep(
+        live=[DeviceBeamChoice(1, 9, 0.0)],
+        finished=[],
+        stop=False,
+        generation=0,
+    )
+    controller.set_gpu_results({"parent": stale})
+    assert "parent" not in controller._gpu_results
+    controller._gpu_results["parent"] = stale
+    outputs: dict[int, list] = defaultdict(list)
+    controller.advance(outputs)
+    assert group.generated == [[]]
+    assert not any(outputs.values())
+    assert parent.status == RequestStatus.PREEMPTED
+    bad = DeviceBeamStep(
+        live=[DeviceBeamChoice(1, 9, 0.0)],
+        finished=[],
+        stop=False,
+        generation=group.generation,
+    )
+    controller.set_gpu_results({"parent": bad})
+    controller.advance(outputs)
+    assert group.generated == [[]]
+    assert not any(outputs.values())
+
+
+def test_error_finishes_a_requeued_parent():
+    controller, sched, parent = _controller()
+    sched.waiting = _Wait()
+    controller.requeue_group("parent")
+    assert parent.status == RequestStatus.PREEMPTED
+    assert sched.waiting.items[0].request_id == "parent"
+    outputs: dict[int, list] = defaultdict(list)
+    controller._error_into(
+        controller.groups["parent"],
+        outputs,
+        "Not enough free KV blocks to fork beam group parent.",
+    )
+    assert parent.status == RequestStatus.FINISHED_ERROR
+    assert sched.waiting.items == []
+    assert "parent" not in controller.groups
+    assert controller.req_to_group == {}
+    assert all(req.request_id != "parent" for req in sched.running)
+    batch = [item for items in outputs.values() for item in items]
+    assert len(batch) == 1
+    assert batch[0].request_id == "parent"
+    assert batch[0].finish_reason == FinishReason.ERROR
+    assert batch[0].error is not None
+    assert "KV" in batch[0].error.message
+
+
+def test_timestamp_error_on_a_beam_slot_fails_the_parent():
+    controller, sched, parent = _controller()
+    child = _request("parent#b1", width=2)
+    sched.requests[child.request_id] = child
+    sched.running.append(child)
+    group = controller.groups["parent"]
+    group.slots = ["parent", child.request_id]
+    controller.req_to_group[child.request_id] = "parent"
+    grouped, plain = controller.split_processor_errors(
+        {
+            "parent#b1": "Whisper timestamp processor failed: boom",
+            "other": "plain failure",
+        }
+    )
+    assert grouped == {"parent": "Whisper timestamp processor failed: boom"}
+    assert plain == {"other": "plain failure"}
+    outputs: dict[int, list] = defaultdict(list)
+    controller.fail_groups(grouped, outputs)
+    assert parent.status == RequestStatus.FINISHED_ERROR
+    assert child.request_id not in sched.requests
+    assert "parent" not in controller.groups
+    assert controller.req_to_group == {}
+    batch = [item for items in outputs.values() for item in items]
+    assert [item.request_id for item in batch] == ["parent"]
+    assert batch[0].finish_reason == FinishReason.ERROR
+    assert batch[0].error is not None
+    assert "boom" in batch[0].error.message
+
+
+def test_gpu_select_defaults_off(monkeypatch):
+    monkeypatch.delenv("VLLM_BEAM_GPU_SELECT", raising=False)
+    from vllm.v1.core.sched.beam_select import beam_gpu_select_enabled
+
+    assert beam_gpu_select_enabled() is False
+    controller, _sched, _parent = _controller()
+    assert controller.plan_select({"parent": 1}) is None
+    monkeypatch.setenv("VLLM_BEAM_GPU_SELECT", "1")
+    assert beam_gpu_select_enabled() is True

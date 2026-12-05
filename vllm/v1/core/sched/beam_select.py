@@ -23,9 +23,13 @@ from vllm.v1.core.sched.beam import BeamChoice, BeamStepResult, Hypothesis
 
 
 def beam_gpu_select_enabled() -> bool:
-    """On unless ``VLLM_BEAM_GPU_SELECT`` is 0/false/off."""
-    raw = os.environ.get("VLLM_BEAM_GPU_SELECT", "1").strip().lower()
-    return raw not in {"0", "false", "no", "off"}
+    """Off unless ``VLLM_BEAM_GPU_SELECT`` is 1/true/on.
+
+    The device step launches hundreds of small kernels and is slower than
+    ``select_beams`` on the host, so the CPU path stays the default.
+    """
+    raw = os.environ.get("VLLM_BEAM_GPU_SELECT", "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,7 @@ class BeamSelectGroupPlan:
     eos_token_ids: tuple[int, ...]
     slots: tuple[str, ...]
     cum_logprobs: tuple[float, ...]
+    generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -69,9 +74,18 @@ class DeviceBeamStep:
     live: list[DeviceBeamChoice]
     finished: list[DeviceBeamFinished]
     stop: bool
+    generation: int = 0
 
-    def to_step(self, parent_tokens: list[list[int]]) -> BeamStepResult:
-        """Append the chosen token onto the parent text the scheduler holds."""
+    def to_step(self, parent_tokens: list[list[int]]) -> BeamStepResult | None:
+        """Append the chosen token onto the parent text the scheduler holds.
+
+        Returns None when a parent index is outside the group. That is a
+        stale step, and applying it would raise.
+        """
+        width = len(parent_tokens)
+        chosen = (*self.finished, *self.live)
+        if any(item.parent_index < 0 or item.parent_index >= width for item in chosen):
+            return None
         result = BeamStepResult(stop=self.stop)
         for item in self.finished:
             result.finished.append(
@@ -109,6 +123,7 @@ class BeamSelectGpu:
     fin_valid: torch.Tensor
     fin_is_stop: torch.Tensor
     stop: torch.Tensor
+    generations: list[int]
 
     def to_cpu_nonblocking(self) -> BeamSelectGpu:
         def copy(tensor: torch.Tensor) -> torch.Tensor:
@@ -128,6 +143,7 @@ class BeamSelectGpu:
             copy(self.fin_valid),
             copy(self.fin_is_stop),
             copy(self.stop),
+            list(self.generations),
         )
 
     def to_results(self) -> dict[str, DeviceBeamStep]:
@@ -144,6 +160,7 @@ class BeamSelectGpu:
         stop = self.stop.tolist()
         out: dict[str, DeviceBeamStep] = {}
         for group, group_id in enumerate(self.group_ids):
+            generation = self.generations[group] if group < len(self.generations) else 0
             live: list[DeviceBeamChoice] = []
             finished: list[DeviceBeamFinished] = []
             for parent, token, cum, valid in zip(
@@ -171,7 +188,10 @@ class BeamSelectGpu:
                         )
                     )
             out[group_id] = DeviceBeamStep(
-                live=live, finished=finished, stop=bool(stop[group])
+                live=live,
+                finished=finished,
+                stop=bool(stop[group]),
+                generation=generation,
             )
         return out
 
@@ -331,6 +351,7 @@ def select_beam_batch(
         fin_valid,
         fin_is_stop,
         stop,
+        [],
     )
 
 
@@ -416,6 +437,7 @@ def select_plan_on_device(
         max_width=max_width,
     )
     selected.group_ids = [group.request_id for group in groups]
+    selected.generations = [group.generation for group in groups]
     return selected
 
 
@@ -460,4 +482,5 @@ def _empty(group_count: int, width: int, device: torch.device) -> BeamSelectGpu:
         torch.zeros(group_count, width, dtype=torch.bool, device=device),
         torch.zeros(group_count, width, dtype=torch.bool, device=device),
         torch.zeros(group_count, dtype=torch.bool, device=device),
+        [],
     )

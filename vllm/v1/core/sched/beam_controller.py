@@ -58,6 +58,9 @@ class BeamGroup:
     finished: list[Hypothesis] = field(default_factory=list)
     pending: dict[str, list[tuple[int, float]]] = field(default_factory=dict)
     next_child: int = 0
+    # Bumped when the group is requeued or finished. An in-flight device
+    # selection from an older generation is dropped instead of applied.
+    generation: int = 0
 
 
 class BeamSearchController:
@@ -168,8 +171,45 @@ class BeamSearchController:
         self._gpu_results.clear()
 
     def set_gpu_results(self, results: dict[str, DeviceBeamStep]) -> None:
-        """Install device beam steps for the output being applied."""
-        self._gpu_results = results
+        """Install device beam steps whose generation still matches the group."""
+        kept: dict[str, DeviceBeamStep] = {}
+        for req_id, step in results.items():
+            group = self.groups.get(req_id)
+            if group is None or step.generation != group.generation:
+                continue
+            kept[req_id] = step
+        self._gpu_results = kept
+
+    def split_processor_errors(
+        self, row_errors: dict[str, str]
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Map row failures onto the client request. Other rows stay as-is.
+
+        A beam slot's id is not the id the client is waiting on. The whole
+        group fails under the parent id, once.
+        """
+        grouped: dict[str, str] = {}
+        plain: dict[str, str] = {}
+        for req_id, message in row_errors.items():
+            group_id = self.req_to_group.get(req_id)
+            if group_id is None:
+                plain[req_id] = message
+            else:
+                grouped.setdefault(group_id, message)
+        return grouped, plain
+
+    def fail_groups(
+        self,
+        errors: dict[str, str],
+        outputs: dict[int, list[EngineCoreOutput]],
+    ) -> None:
+        """Finish each group with the processor error. Siblings included."""
+        for group_id, message in errors.items():
+            group = self.groups.get(group_id)
+            if group is None:
+                continue
+            self._gpu_results.pop(group_id, None)
+            self._error_into(group, outputs, message)
 
     def has_gpu_result(self, req_id: str) -> bool:
         group_id = self.req_to_group.get(req_id)
@@ -195,6 +235,7 @@ class BeamSearchController:
                     eos_token_ids=tuple(sorted(group.eos_token_ids)),
                     slots=tuple(group.slots),
                     cum_logprobs=tuple(group.cum_logprobs),
+                    generation=group.generation,
                 )
             )
         if not groups:
@@ -330,6 +371,11 @@ class BeamSearchController:
                 still.append(hold)
         self.pending_holds = still
 
+    def _invalidate(self, group: BeamGroup) -> None:
+        """Drop an in-flight device step and ignore any that arrive later."""
+        group.generation += 1
+        self._gpu_results.pop(group.request_id, None)
+
     def _forget_group(self, group_id: str) -> None:
         group = self.groups.pop(group_id, None)
         if group is None:
@@ -358,7 +404,11 @@ class BeamSearchController:
                 error=RequestError(code="generation_error", message=message),
             )
         )
-        self._release_slots(group, RequestStatus.FINISHED_ERROR, emit=False)
+        self._invalidate(group)
+        # finish_requests removes running and waiting rows. Dropping only
+        # running left a requeued parent in waiting with FINISHED_ERROR, and
+        # the next schedule() died on that status.
+        self.scheduler.finish_requests(group.request_id, RequestStatus.FINISHED_ERROR)
 
     def requeue_group(self, req_id: str) -> list[str]:
         """Put the whole group back on the waiting queue, from its prompt.
@@ -408,6 +458,7 @@ class BeamSearchController:
         parent.replace_output_tokens([])
         parent.block_hashes.clear()
         self._preempt_running_request(parent)
+        self._invalidate(group)
         group.slots = [group.request_id]
         group.generated = [[]]
         group.cum_logprobs = [0.0]
@@ -511,12 +562,18 @@ class BeamSearchController:
         self, group: BeamGroup, outputs: dict[int, list[EngineCoreOutput]]
     ) -> None:
         gpu = self._gpu_results.pop(group.request_id, None)
+        if gpu is not None and gpu.generation != group.generation:
+            # The group was requeued or finished while this step was in flight.
+            # Leave pending alone: those samples belong to the reset group.
+            return
         per_beam = [
             group.pending[slot] for slot in group.slots if slot in group.pending
         ]
         group.pending.clear()
         if gpu is not None:
             result = gpu.to_step(group.generated)
+            if result is None:
+                return
         elif any(not pairs for pairs in per_beam) or len(per_beam) != len(group.slots):
             logger.error(
                 "Beam group %s sampled without logprobs; stopping it.",

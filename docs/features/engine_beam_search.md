@@ -26,12 +26,13 @@ processed logprobs, so repetition penalties and logits processors are part of
 the ranking. Returned logprobs for every request on that engine use processed
 logprobs.
 
-Async scheduling stays on. Beam selection runs on the GPU in the worker,
-before the async output copy, so the scheduler only receives the chosen
-tokens. `VLLM_BEAM_GPU_SELECT=0` keeps that step on the CPU. A beam row is
-not given a placeholder token: the next token does not exist until this
-step's logprobs have been selected, and scheduling it earlier would feed
-the slot's previous sample into the model.
+Async scheduling stays on. Beam selection stays on the CPU. Set
+`VLLM_BEAM_GPU_SELECT=1` to run that step on the GPU in the worker, before
+the async output copy, so the scheduler only receives the chosen tokens.
+The device step is off by default because it is slower than the CPU step.
+A beam row is not given a placeholder token: the next token does not exist
+until this step's logprobs have been selected, and scheduling it earlier
+would feed the slot's previous sample into the model.
 While a step that scheduled beam rows is still in flight, other beam rows
 wait, so the groups stay in one phase instead of alternating halves. Greedy
 and other non-beam requests still run in that gap and still overlap
@@ -46,7 +47,10 @@ abort.
 
 Under KV pressure the scheduler preempts other running requests, or requeues
 another beam group as a whole from its prompt, to free blocks for the fork.
-The group is finished with an error only when it cannot fit even alone.
+A device selection result from before that requeue is discarded, so it is
+not applied to the reset group. The group is finished with an error only
+when it cannot fit even alone. A timestamp-processor error on one beam is
+reported on the client request and finishes the whole group.
 Those three outcomes (keep the beams that fit, preempt or requeue, finish
 with an error) are what a failed fork does. `VLLM_BEAM_FORK_POLICY` is a
 test hook (`shrink`, `preempt`, or `error`) that forces one of them. Leave

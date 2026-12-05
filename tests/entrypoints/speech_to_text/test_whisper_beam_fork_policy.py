@@ -146,9 +146,97 @@ def test_fork_policies_run_on_the_gpu(vllm_runner, monkeypatch):
         ]
         assert len(errors) == 1
         assert len(goods) == 1
-        assert errors[0].outputs[0].finish_reason != "abort"
-        assert errors[0].error is not None
-        assert "KV" in errors[0].error.message
+        assert errors[0].outputs[0].finish_reason == "error"
         assert goods[0].outputs[0].text.strip()
         assert list(goods[0].outputs[0].token_ids)
+        _assert_clean(scheduler, baseline)
+
+
+PROCESSOR = "vllm.model_executor.models.whisper_logits:WhisperTimestampLogitsProcessor"
+
+
+def _runner_kwargs(**extra):
+    kwargs = dict(
+        dtype="half",
+        max_model_len=448,
+        max_num_seqs=8,
+        max_logprobs=20,
+        limit_mm_per_prompt={"audio": 1},
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        gpu_memory_utilization=0.4,
+        async_scheduling=True,
+        beam_search_impl="engine",
+        logprobs_mode="processed_logprobs",
+    )
+    kwargs.update(extra)
+    return kwargs
+
+
+def _in_process(monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    import vllm.envs as envs
+
+    monkeypatch.setattr(envs, "VLLM_ENABLE_V1_MULTIPROCESSING", False, raising=False)
+
+
+def test_beam_timestamp_error_finishes_the_client_request(vllm_runner, monkeypatch):
+    """A timestamp failure on a beam row is the client's error, not empty text."""
+    _in_process(monkeypatch)
+    from vllm.model_executor.models.whisper_logits import (
+        WhisperTimestampLogitsProcessor,
+    )
+
+    prompt = _prompt()
+    WhisperTimestampLogitsProcessor.fail_beam_requests = False
+    try:
+        with vllm_runner(
+            MODEL,
+            logits_processors=[PROCESSOR],
+            **_runner_kwargs(),
+        ) as runner:
+            llm = runner.get_llm()
+            scheduler = _scheduler(llm)
+            baseline = _free_blocks(scheduler)
+            WhisperTimestampLogitsProcessor.fail_beam_requests = True
+            failed = llm.generate(
+                [prompt, prompt],
+                [_beam_params(), _greedy_params()],
+            )
+            beam_out = failed[0].outputs[0]
+            greedy_out = failed[1].outputs[0]
+            assert beam_out.finish_reason == "error"
+            assert beam_out.finish_reason != "length"
+            assert greedy_out.finish_reason in ("stop", "length")
+            assert greedy_out.text.strip()
+            assert list(greedy_out.token_ids)
+            _assert_clean(scheduler, baseline)
+    finally:
+        WhisperTimestampLogitsProcessor.fail_beam_requests = False
+
+
+def test_low_memory_async_gpu_select_stays_up(vllm_runner, monkeypatch):
+    """KV pressure with async scheduling and device selection does not crash."""
+    _in_process(monkeypatch)
+    monkeypatch.setenv("VLLM_BEAM_GPU_SELECT", "1")
+    prompt = _prompt()
+    with vllm_runner(
+        MODEL,
+        num_gpu_blocks_override=48,
+        **_runner_kwargs(),
+    ) as runner:
+        llm = runner.get_llm()
+        scheduler = _scheduler(llm)
+        baseline = _free_blocks(scheduler)
+        outputs = llm.generate(
+            [prompt, prompt, prompt, prompt],
+            [_beam_params(), _greedy_params(), _beam_params(), _greedy_params()],
+        )
+        assert len(outputs) == 4
+        for item in outputs:
+            out = item.outputs[0]
+            assert out.finish_reason in ("stop", "length", "error")
+            if out.finish_reason != "error":
+                assert out.text.strip()
+                assert list(out.token_ids)
         _assert_clean(scheduler, baseline)

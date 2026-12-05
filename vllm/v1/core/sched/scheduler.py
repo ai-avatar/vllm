@@ -2574,19 +2574,20 @@ class Scheduler(SchedulerInterface):
             # Drop this step before any work that might schedule again.
             self.beam_controller.complete_beam_step(id(scheduler_output))
             self.beam_controller.set_gpu_results(model_runner_output.beam_select or {})
-        logits_processor_errors = dict(
-            model_runner_output.logits_processor_errors or {}
-        )
-        if self.beam_controller is not None and logits_processor_errors:
-            remapped: dict[str, str] = {}
-            for req_id, message in logits_processor_errors.items():
-                group_id = self.beam_controller.req_to_group.get(req_id, req_id)
-                remapped.setdefault(group_id, message)
-            logits_processor_errors = remapped
+        raw_processor_errors = dict(model_runner_output.logits_processor_errors or {})
+        beam_group_errors: dict[str, str] = {}
+        if self.beam_controller is not None:
+            beam_group_errors, logits_processor_errors = (
+                self.beam_controller.split_processor_errors(raw_processor_errors)
+            )
+        else:
+            logits_processor_errors = raw_processor_errors
         failed_logits_processor_ids = set(logits_processor_errors)
-        if self.beam_controller is not None and failed_logits_processor_ids:
+        if self.beam_controller is not None and beam_group_errors:
+            # A beam row's id is a sibling slot. Fail every slot, and finish
+            # the client request, not the slot.
             failed_logits_processor_ids.update(
-                self.beam_controller.expand_ids(list(logits_processor_errors))
+                self.beam_controller.expand_ids(list(beam_group_errors))
             )
         # A step with tokens can make schedule() produce work again.
         if (
@@ -2944,6 +2945,9 @@ class Scheduler(SchedulerInterface):
                 assert prompt_token_id_logprobs is None
 
         if self.beam_controller is not None:
+            if beam_group_errors:
+                self.beam_controller.fail_groups(beam_group_errors, outputs)
+                self._logits_processor_failures += len(beam_group_errors)
             self.beam_controller.advance(outputs)
 
         # Remove stopped requests from their queues, then enqueue the ones
