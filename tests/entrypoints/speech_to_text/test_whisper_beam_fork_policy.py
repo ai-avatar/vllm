@@ -259,11 +259,16 @@ def test_low_memory_async_gpu_select_stays_up(
     _in_process(monkeypatch)
     monkeypatch.setenv("VLLM_BEAM_GPU_SELECT", gpu_select)
     prompt = _prompt()
-    # One whisper-tiny request needs about 122 blocks, so 48 never starts.
-    # 160 admits one request and cannot hold two beam-2 plus two greedy.
+    # The CUDA fixture uses block_size 16. Startup reserves one null block
+    # and charges the encoder cache to the same pool. max_num_seqs *
+    # max_model_len is 8 * 448 = 3584 tokens, 224 blocks, plus
+    # cdiv(448, 16) = 28 decoder blocks. 253 blocks are required, so 160
+    # and 200 never start (about 0.02 GiB needed, 0.01 GiB available).
+    # 256 is the first size that starts. 320 keeps that margin and still
+    # cannot hold two beam-2 requests plus two greedy requests at once.
     with vllm_runner(
         MODEL,
-        num_gpu_blocks_override=160,
+        num_gpu_blocks_override=320,
         **_runner_kwargs(),
     ) as runner:
         llm = runner.get_llm()
