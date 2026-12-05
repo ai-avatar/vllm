@@ -29,9 +29,21 @@ logprobs.
 Async scheduling stays on. A beam row is not given a placeholder token: the
 next token does not exist until this step's logprobs have been selected, and
 scheduling it earlier would feed the slot's previous sample into the model.
-Greedy and other non-beam requests on the same engine still overlap
+While a step that scheduled beam rows is still in flight, other beam rows
+wait, so the groups stay in one phase instead of alternating halves. Greedy
+and other non-beam requests still run in that gap and still overlap
 scheduling with GPU work. `--no-async-scheduling` is not required. Turning it
 on would apply to every request on that engine, including greedy ones.
+
+A beam parent reserves its remaining `beam_width - 1` rows from the moment it
+is admitted until the siblings exist. Those rows are not given to another
+request on the next scheduling step. If a fork still cannot get a row, the
+group continues with the beams that fit. It does not finish as an empty
+abort.
+
+Under KV pressure the scheduler preempts other running requests, or requeues
+another beam group as a whole from its prompt, to free blocks for the fork.
+The group is finished with an error only when it cannot fit even alone.
 
 A transcription or translation request with `use_beam_search: true` then
 makes one `generate` call. `n` is the beam width. The search uses CTranslate2

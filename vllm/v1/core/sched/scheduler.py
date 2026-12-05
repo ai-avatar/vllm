@@ -853,6 +853,15 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
+            if self.beam_controller is not None and self.beam_controller.defer_beam_row(
+                request.request_id
+            ):
+                # A beam step is still in flight. Scheduling this group now
+                # would split the beams across two phases. Greedy rows in
+                # this loop still run and fill the gap.
+                req_index += 1
+                continue
+
             if (
                 self.beam_controller is not None
                 and self.beam_controller.owns(request.request_id)
@@ -959,13 +968,13 @@ class Scheduler(SchedulerInterface):
                     if self.beam_controller is not None and self.beam_controller.owns(
                         preempted_req.request_id
                     ):
-                        # Re-prefilling one beam would desync the group. Drop
-                        # the group instead of recomputing it.
-                        aborted = set(
-                            self.beam_controller.abort_group(preempted_req.request_id)
+                        # Re-prefilling one beam would desync the group.
+                        # Requeue every beam in it, from the prompt.
+                        requeued = set(
+                            self.beam_controller.requeue_group(preempted_req.request_id)
                         )
                         restored = self._unschedule_ids(
-                            aborted,
+                            requeued,
                             scheduled_running_reqs,
                             num_scheduled_tokens,
                             req_to_new_blocks,
@@ -974,7 +983,7 @@ class Scheduler(SchedulerInterface):
                         )
                         token_budget += restored
                         input_budget += restored
-                        if request.request_id in aborted:
+                        if request.request_id in requeued:
                             break
                         try:
                             req_index = self.running.index(request)
@@ -1153,7 +1162,14 @@ class Scheduler(SchedulerInterface):
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
             # Slots a beam parent will use for siblings that are not running yet.
-            beam_slots_reserved = 0
+            # Seed with groups already running: their siblings are created
+            # only after the next sample, and this counter used to reset
+            # every call and give those slots away.
+            beam_slots_reserved = (
+                self.beam_controller.outstanding_child_slots()
+                if self.beam_controller is not None
+                else 0
+            )
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1198,6 +1214,11 @@ class Scheduler(SchedulerInterface):
                     decision = self.beam_controller.admission(
                         request.request_id, num_running
                     )
+                    if decision == "admit" and self.beam_controller.hold_new_beam(
+                        request.request_id
+                    ):
+                        # Join the beam phase instead of the gap step.
+                        decision = "wait"
                     if decision == "reject":
                         request = request_queue.pop_request()
                         self.deferred_waiting.discard(request)
@@ -1966,6 +1987,11 @@ class Scheduler(SchedulerInterface):
             and not self._has_decode_awaiting_cadence()
         ):
             self._idle_step = scheduler_output
+        if self.beam_controller is not None and any(
+            self.beam_controller.owns(req_id)
+            for req_id in scheduler_output.num_scheduled_tokens
+        ):
+            self.beam_controller.note_beam_step(id(scheduler_output))
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -2540,6 +2566,9 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        if self.beam_controller is not None:
+            # Drop this step before any work that might schedule again.
+            self.beam_controller.complete_beam_step(id(scheduler_output))
         # A step with tokens can make schedule() produce work again.
         if (
             scheduler_output.total_num_scheduled_tokens

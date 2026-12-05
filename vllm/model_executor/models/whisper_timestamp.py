@@ -22,7 +22,14 @@ import math
 
 import torch
 
+from vllm.logger import init_logger
+from vllm.triton_utils import HAS_TRITON, tl, triton
+
+logger = init_logger(__name__)
+
 NEG_INF = float("-inf")
+_TRITON_MASK_FAILED = False
+_VOCAB_IDS: dict[tuple[str, int | None, int], torch.Tensor] = {}
 
 
 def apply_whisper_timestamp_logits(
@@ -130,22 +137,22 @@ def apply_whisper_timestamp_logits_batch(
     max_initial_timestamp_index: torch.Tensor,
     active: torch.Tensor,
     detect_timestamp_from_logprob: bool = True,
+    uniform_timestamp_begin: int | None = None,
 ) -> torch.Tensor:
     """Mask a batch of rows with the same rules as the Python function.
 
     ``token_ids`` is ``[batch, seq]`` and already includes the decoder prompt.
-    ``max_initial_timestamp_index`` uses ``-1`` when the cap is unset. Inactive
-    rows are left unchanged. The vocab axis is masked with tensor ops.
+    ``logits`` is updated in place. ``max_initial_timestamp_index`` uses ``-1``
+    when the cap is unset. Inactive rows are left unchanged.
+    ``uniform_timestamp_begin`` is set when every active row shares that
+    timestamp id, so the mass check can slice the vocab instead of masking it.
     """
-    scores = logits.clone()
+    scores = logits
     batch, vocab = scores.shape
-    if batch == 0:
+    if batch == 0 or vocab == 0:
         return scores
     device = scores.device
     rows = torch.arange(batch, device=device)
-    neg = torch.tensor(float("-inf"), dtype=scores.dtype, device=device)
-    current = scores[rows, no_timestamps_token_id]
-    scores[rows, no_timestamps_token_id] = torch.where(active, neg, current)
 
     width = token_ids.shape[1]
     prompt_lens = prompt_lens.to(dtype=torch.long, device=device)
@@ -153,7 +160,9 @@ def apply_whisper_timestamp_logits_batch(
     timestamp_begin = timestamp_begin.to(dtype=torch.long, device=device)
     eos_token_id = eos_token_id.to(dtype=torch.long, device=device)
     max_initial = max_initial_timestamp_index.to(dtype=torch.long, device=device)
+    no_timestamps_token_id = no_timestamps_token_id.to(dtype=torch.long, device=device)
     token_ids = token_ids.to(device=device)
+    active = active.to(device=device, dtype=torch.bool)
 
     prompt_last_idx = (prompt_lens - 1).clamp(min=0, max=width - 1)
     prompt_last = token_ids[rows, prompt_last_idx]
@@ -187,9 +196,102 @@ def apply_whisper_timestamp_logits_batch(
         last_ts_id,
         torch.where(advance, last_ts_id + 1, timestamp_begin),
     )
+    force_first = active & (gen_len == 0) & ~prompt_opened
 
-    vocab_ids = torch.arange(vocab, device=device).unsqueeze(0)
+    _apply_structural_mask(
+        scores,
+        active,
+        timestamp_begin,
+        no_timestamps_token_id,
+        eos_token_id,
+        max_initial,
+        ts_floor,
+        last_was_ts,
+        penultimate_was_ts,
+        force_first,
+    )
+    if detect_timestamp_from_logprob:
+        _force_timestamp_mass(scores, active, timestamp_begin, uniform_timestamp_begin)
+    return scores
+
+
+def _vocab_arange(vocab: int, device: torch.device) -> torch.Tensor:
+    key = (device.type, device.index, vocab)
+    cached = _VOCAB_IDS.get(key)
+    if cached is None or cached.device != device:
+        cached = torch.arange(vocab, device=device)
+        _VOCAB_IDS[key] = cached
+    return cached
+
+
+def _apply_structural_mask(
+    scores: torch.Tensor,
+    active: torch.Tensor,
+    timestamp_begin: torch.Tensor,
+    no_timestamps_token_id: torch.Tensor,
+    eos_token_id: torch.Tensor,
+    max_initial: torch.Tensor,
+    ts_floor: torch.Tensor,
+    last_was_ts: torch.Tensor,
+    penultimate_was_ts: torch.Tensor,
+    force_first: torch.Tensor,
+) -> None:
+    global _TRITON_MASK_FAILED
+    if scores.is_cuda and HAS_TRITON and not _TRITON_MASK_FAILED:
+        try:
+            _mask_triton(
+                scores,
+                active,
+                timestamp_begin,
+                no_timestamps_token_id,
+                eos_token_id,
+                max_initial,
+                ts_floor,
+                last_was_ts,
+                penultimate_was_ts,
+                force_first,
+            )
+            return
+        except Exception:
+            _TRITON_MASK_FAILED = True
+            logger.exception(
+                "Whisper timestamp Triton mask failed; using the torch mask."
+            )
+    _mask_torch(
+        scores,
+        active,
+        timestamp_begin,
+        no_timestamps_token_id,
+        eos_token_id,
+        max_initial,
+        ts_floor,
+        last_was_ts,
+        penultimate_was_ts,
+        force_first,
+    )
+
+
+def _mask_torch(
+    scores: torch.Tensor,
+    active: torch.Tensor,
+    timestamp_begin: torch.Tensor,
+    no_timestamps_token_id: torch.Tensor,
+    eos_token_id: torch.Tensor,
+    max_initial: torch.Tensor,
+    ts_floor: torch.Tensor,
+    last_was_ts: torch.Tensor,
+    penultimate_was_ts: torch.Tensor,
+    force_first: torch.Tensor,
+) -> None:
+    batch, vocab = scores.shape
+    device = scores.device
+    rows = torch.arange(batch, device=device)
+    vocab_ids = _vocab_arange(vocab, device).unsqueeze(0)
     is_timestamp_col = vocab_ids >= timestamp_begin.unsqueeze(1)
+    ban_no_ts = torch.zeros_like(is_timestamp_col)
+    in_vocab = (no_timestamps_token_id >= 0) & (no_timestamps_token_id < vocab)
+    safe_id = no_timestamps_token_id.clamp(0, vocab - 1)
+    ban_no_ts[rows, safe_id] = active & in_vocab
     mask_all_ts = (active & last_was_ts & penultimate_was_ts).unsqueeze(1)
     mask_text = (active & last_was_ts & ~penultimate_was_ts).unsqueeze(1) & (
         vocab_ids < eos_token_id.unsqueeze(1)
@@ -197,30 +299,120 @@ def apply_whisper_timestamp_logits_batch(
     mask_mono = (
         active.unsqueeze(1) & is_timestamp_col & (vocab_ids < ts_floor.unsqueeze(1))
     )
-    force_first = active & (gen_len == 0) & ~prompt_opened
     mask_non_ts = force_first.unsqueeze(1) & ~is_timestamp_col
     has_cap = force_first & (max_initial >= 0)
     cap = timestamp_begin + max_initial
     mask_cap = has_cap.unsqueeze(1) & (vocab_ids > cap.unsqueeze(1))
     mask = (
-        (mask_all_ts & is_timestamp_col)
+        ban_no_ts
+        | (mask_all_ts & is_timestamp_col)
         | mask_text
         | mask_mono
         | mask_non_ts
         | mask_cap
     )
-    scores = scores.masked_fill(mask, float("-inf"))
+    scores.masked_fill_(mask, NEG_INF)
 
-    if detect_timestamp_from_logprob and vocab > 0:
-        row_ok = torch.isfinite(scores).any(dim=-1)
-        safe = torch.where(row_ok.unsqueeze(1), scores, torch.zeros_like(scores))
-        logprobs = torch.log_softmax(safe, dim=-1)
-        ts_lp = logprobs.masked_fill(~is_timestamp_col, float("-inf"))
-        text_lp = logprobs.masked_fill(is_timestamp_col, float("-inf"))
-        ts_mass = torch.logsumexp(ts_lp, dim=-1)
-        text_max = text_lp.max(dim=-1).values
-        force = active & row_ok & (ts_mass > text_max)
-        scores = scores.masked_fill(
-            force.unsqueeze(1) & ~is_timestamp_col, float("-inf")
-        )
-    return scores
+
+def _force_timestamp_mass(
+    scores: torch.Tensor,
+    active: torch.Tensor,
+    timestamp_begin: torch.Tensor,
+    uniform_timestamp_begin: int | None,
+) -> None:
+    """Force a timestamp when timestamp mass beats the best text logit.
+
+    Subtracting the same logsumexp from both sides cancels, so this compares
+    the raw timestamp logsumexp with the raw text max. No log_softmax copy.
+    """
+    _batch, vocab = scores.shape
+    if vocab == 0:
+        return
+    ts0 = uniform_timestamp_begin
+    if ts0 is not None and 0 < ts0 < vocab:
+        ts_mass = torch.logsumexp(scores[:, ts0:], dim=-1)
+        text_max = scores[:, :ts0].amax(dim=-1)
+        force = active & (ts_mass > text_max)
+        scores[:, :ts0].masked_fill_(force.unsqueeze(1), NEG_INF)
+        return
+    vocab_ids = _vocab_arange(vocab, scores.device)
+    is_ts = vocab_ids >= timestamp_begin.unsqueeze(1)
+    ts_mass = torch.logsumexp(scores.masked_fill(~is_ts, NEG_INF), dim=-1)
+    text_max = scores.masked_fill(is_ts, NEG_INF).amax(dim=-1)
+    force = active & (ts_mass > text_max)
+    scores.masked_fill_(force.unsqueeze(1) & ~is_ts, NEG_INF)
+
+
+def _mask_triton(
+    scores: torch.Tensor,
+    active: torch.Tensor,
+    timestamp_begin: torch.Tensor,
+    no_timestamps_token_id: torch.Tensor,
+    eos_token_id: torch.Tensor,
+    max_initial: torch.Tensor,
+    ts_floor: torch.Tensor,
+    last_was_ts: torch.Tensor,
+    penultimate_was_ts: torch.Tensor,
+    force_first: torch.Tensor,
+) -> None:
+    batch, vocab = scores.shape
+    block = 1024
+    grid = (batch, triton.cdiv(vocab, block))
+    _whisper_ts_mask_kernel[grid](
+        scores,
+        scores.stride(0),
+        active.to(torch.int32),
+        timestamp_begin.to(torch.int32),
+        no_timestamps_token_id.to(torch.int32),
+        eos_token_id.to(torch.int32),
+        max_initial.to(torch.int32),
+        ts_floor.to(torch.int32),
+        last_was_ts.to(torch.int32),
+        penultimate_was_ts.to(torch.int32),
+        force_first.to(torch.int32),
+        vocab,
+        BLOCK=block,
+    )
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _whisper_ts_mask_kernel(
+        logits_ptr,
+        logits_stride,
+        active_ptr,
+        begin_ptr,
+        no_ts_ptr,
+        eos_ptr,
+        cap_ptr,
+        floor_ptr,
+        last_was_ptr,
+        penult_ptr,
+        force_first_ptr,
+        vocab,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        if tl.load(active_ptr + row) == 0:
+            return
+        cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        mask = cols < vocab
+        logits = tl.load(logits_ptr + row * logits_stride + cols, mask=mask, other=0.0)
+        begin = tl.load(begin_ptr + row)
+        no_ts = tl.load(no_ts_ptr + row)
+        eos = tl.load(eos_ptr + row)
+        cap = tl.load(cap_ptr + row)
+        floor = tl.load(floor_ptr + row)
+        last_was = tl.load(last_was_ptr + row)
+        penult = tl.load(penult_ptr + row)
+        force_first = tl.load(force_first_ptr + row)
+        ban = cols == no_ts
+        ban = ban | ((last_was != 0) & (penult != 0) & (cols >= begin))
+        ban = ban | ((last_was != 0) & (penult == 0) & (cols < eos))
+        ban = ban | ((cols >= begin) & (cols < floor))
+        ban = ban | ((force_first != 0) & (cols < begin))
+        has_cap = (force_first != 0) & (cap >= 0)
+        ban = ban | (has_cap & (cols > (begin + cap)))
+        logits = tl.where(ban, float("-inf"), logits)
+        tl.store(logits_ptr + row * logits_stride + cols, logits, mask=mask)

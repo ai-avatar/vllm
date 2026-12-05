@@ -163,56 +163,205 @@ def test_tensor_mask_matches_python_rules():
                 assert got_i == pytest.approx(pure_i)
 
 
-def test_processor_uses_the_prompt_timestamp_and_leaves_other_rows():
-    import numpy as np
+def _active_params():
+    from vllm.sampling_params import SamplingParams
+
+    return SamplingParams(
+        max_tokens=8,
+        extra_args={
+            "whisper_timestamp_begin": TS0,
+            "whisper_no_timestamps_token_id": NO_TS,
+            "whisper_eos_token_id": EOS,
+        },
+    )
+
+
+def _processor(tokens, prompt_lens, *, nslots: int = 4, active: int = 1):
     import torch
 
     from vllm.model_executor.models.whisper_logits import (
         WhisperTimestampLogitsProcessor,
     )
-    from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
-
-    prompt = [1, 2, TS0]
-    width = 6
-    row = prompt + [0] * (width - len(prompt))
-    tokens = torch.tensor([row, row], dtype=torch.long)
+    from vllm.sampling_params import SamplingParams
 
     class _Buf:
         def __init__(self, tensor: torch.Tensor) -> None:
             self.gpu = tensor
 
-    proc = WhisperTimestampLogitsProcessor.__new__(WhisperTimestampLogitsProcessor)
-    proc._cfg = [
-        {
-            "timestamp_begin": TS0,
-            "no_timestamps_token_id": NO_TS,
-            "eos_token_id": EOS,
-            "max_initial_timestamp_index": None,
-        },
-        None,
-    ]
-    proc.req_states = type(
-        "S",
-        (),
-        {
-            "prompt_len": _Buf(torch.tensor([len(prompt), len(prompt)])),
-            "all_token_ids": _Buf(tokens),
-        },
-    )()
-    logits = torch.tensor([_row(), _row()], dtype=torch.float32)
-    ctx = LogitsContext(
-        expanded_idx_mapping=torch.tensor([0, 1]),
-        idx_mapping=torch.tensor([0, 1]),
-        idx_mapping_np=np.array([0, 1]),
-        expanded_local_pos=torch.zeros(2, dtype=torch.long),
-        input_ids=torch.zeros(2, dtype=torch.long),
-        pos=torch.zeros(2, dtype=torch.long),
-        seq_lens_upper_bound_np=np.array([len(prompt), len(prompt)]),
+    class _State:
+        device = tokens.device
+        max_num_reqs = nslots
+        prompt_len = _Buf(torch.tensor(prompt_lens, device=tokens.device))
+        all_token_ids = _Buf(tokens)
+
+    proc = WhisperTimestampLogitsProcessor(None, _State())
+    for slot in range(nslots):
+        if slot < active:
+            proc.add_request(slot, _active_params())
+        else:
+            proc.add_request(slot, SamplingParams(max_tokens=8))
+    proc.apply_staged_writes()
+    return proc
+
+
+def _context(n: int, seq_len: int, padded_seq_lens: int | None = None):
+    import numpy as np
+    import torch
+
+    from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
+
+    host_len = padded_seq_lens or n
+    seq_lens = np.zeros(host_len, dtype=np.int64)
+    seq_lens[:n] = seq_len
+    if host_len > n:
+        seq_lens[n:] = 10**6
+    return LogitsContext(
+        expanded_idx_mapping=torch.arange(n),
+        idx_mapping=torch.arange(n),
+        idx_mapping_np=np.arange(n),
+        expanded_local_pos=torch.zeros(n, dtype=torch.long),
+        input_ids=torch.zeros(n, dtype=torch.long),
+        pos=torch.full((n,), seq_len - 1, dtype=torch.long),
+        seq_lens_upper_bound_np=seq_lens,
     )
-    out = proc.apply(logits.clone(), ctx)
+
+
+def test_processor_uses_the_prompt_timestamp_and_leaves_other_rows():
+    import torch
+
+    prompt = [1, 2, TS0]
+    width = 6
+    row = prompt + [0] * (width - len(prompt))
+    tokens = torch.tensor([row, row], dtype=torch.long)
+    proc = _processor(tokens, [len(prompt), len(prompt)])
+    logits = torch.tensor([_row(), _row()], dtype=torch.float32)
+    out = proc.apply(logits.clone(), _context(2, len(prompt)))
     assert torch.equal(out[1], logits[1])
     assert all(math.isinf(out[0, i].item()) for i in range(TS0, VOCAB))
     assert math.isfinite(out[0, 1].item())
+
+
+def test_padded_seq_lens_do_not_crash_or_change_the_mask():
+    # CUDA graphs pad seq_lens_upper_bound past the real batch. The old
+    # processor built one tensor at the padded length and one at the real
+    # length, and the size mismatch killed the engine.
+    import torch
+
+    prompt = [1, 2, TS0]
+    n = 3
+    width = 6
+    row = prompt + [0] * (width - len(prompt))
+    tokens = torch.tensor([row, row, row], dtype=torch.long)
+    proc = _processor(tokens, [len(prompt)] * n, active=n)
+    logits = torch.tensor([_row(), _row(), _row()], dtype=torch.float32)
+    out = proc.apply(logits.clone(), _context(n, len(prompt), padded_seq_lens=40))
+    assert out.shape[0] == n
+    for i in range(n):
+        assert all(math.isinf(out[i, j].item()) for j in range(TS0, VOCAB))
+        assert math.isfinite(out[i, 1].item())
+
+
+def test_apply_does_not_build_tensors_from_host_lists(monkeypatch):
+    import torch
+
+    prompt = [1, 2, TS0]
+    width = 6
+    row = prompt + [0] * (width - len(prompt))
+    tokens = torch.tensor([row, row], dtype=torch.long)
+    proc = _processor(tokens, [len(prompt), len(prompt)])
+    logits = torch.tensor([_row(), _row()], dtype=torch.float32)
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("apply() built a tensor from host data")
+
+    monkeypatch.setattr(torch, "tensor", _boom)
+    out = proc.apply(logits.clone(), _context(2, len(prompt), padded_seq_lens=8))
+    assert out.shape == logits.shape
+
+
+def test_processor_failure_leaves_logits_and_stays_up():
+    import torch
+
+    prompt = [1, 2, TS0]
+    width = 6
+    row = prompt + [0] * (width - len(prompt))
+    tokens = torch.tensor([row, row], dtype=torch.long)
+    proc = _processor(tokens, [len(prompt), len(prompt)])
+    logits = torch.tensor([_row(), _row()], dtype=torch.float32)
+
+    def _crash(*_args, **_kwargs):
+        raise RuntimeError(
+            "The size of tensor a (40) must match the size of tensor b (38)"
+        )
+
+    proc._apply_impl = _crash
+    out = proc.apply(logits.clone(), _context(2, len(prompt)))
+    assert torch.equal(out, logits)
+
+
+def test_uniform_timestamp_mass_matches_the_per_row_path():
+    import torch
+
+    from vllm.model_executor.models.whisper_timestamp import (
+        apply_whisper_timestamp_logits_batch,
+    )
+
+    prompt = [1, 2]
+    seq = prompt + [1]
+    width = len(seq) + 2
+    row = seq + [0] * (width - len(seq))
+    logits = torch.tensor([_row(), _row()], dtype=torch.float32)
+    logits[0, 1] = 1.0
+    logits[1, 1] = 1.0
+    for i in range(TS0, VOCAB):
+        logits[:, i] = 1.0
+    common = dict(
+        token_ids=torch.tensor([row, row], dtype=torch.long),
+        prompt_lens=torch.tensor([len(prompt), len(prompt)]),
+        seq_lens=torch.tensor([len(seq), len(seq)]),
+        timestamp_begin=torch.tensor([TS0, TS0]),
+        no_timestamps_token_id=torch.tensor([NO_TS, NO_TS]),
+        eos_token_id=torch.tensor([EOS, EOS]),
+        max_initial_timestamp_index=torch.tensor([-1, -1]),
+        active=torch.tensor([True, True]),
+    )
+    per_row = apply_whisper_timestamp_logits_batch(
+        logits=logits.clone(), **common, uniform_timestamp_begin=None
+    )
+    uniform = apply_whisper_timestamp_logits_batch(
+        logits=logits.clone(), **common, uniform_timestamp_begin=TS0
+    )
+    assert torch.equal(torch.isfinite(per_row), torch.isfinite(uniform))
+
+
+@pytest.mark.skipif(
+    not __import__("torch").cuda.is_available(), reason="needs a CUDA device"
+)
+def test_odd_batch_with_cudagraph_padding_on_gpu():
+    import torch
+
+    prompt = [1, 2, TS0]
+    n = 3
+    width = 6
+    row = prompt + [0] * (width - len(prompt))
+    tokens = torch.tensor([row] * n, dtype=torch.long, device="cuda")
+    proc = _processor(tokens, [len(prompt)] * n, active=n)
+    ctx = _context(n, len(prompt), padded_seq_lens=8)
+    ctx = type(ctx)(
+        expanded_idx_mapping=ctx.expanded_idx_mapping.cuda(),
+        idx_mapping=ctx.idx_mapping.cuda(),
+        idx_mapping_np=ctx.idx_mapping_np,
+        expanded_local_pos=ctx.expanded_local_pos.cuda(),
+        input_ids=ctx.input_ids.cuda(),
+        pos=ctx.pos.cuda(),
+        seq_lens_upper_bound_np=ctx.seq_lens_upper_bound_np,
+    )
+    logits = torch.tensor([_row()] * n, dtype=torch.float32, device="cuda")
+    out = proc.apply(logits.clone(), ctx)
+    assert out.shape[0] == n
+    for i in range(n):
+        assert all(math.isinf(out[i, j].item()) for j in range(TS0, VOCAB))
+        assert math.isfinite(out[i, 1].item())
 
 
 def test_timestamp_mass_can_be_disabled():

@@ -20,6 +20,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
+import torch
+
+from vllm.logger import init_logger
 from vllm.model_executor.models.whisper_timestamp import (
     apply_whisper_timestamp_logits_batch,
 )
@@ -28,8 +32,6 @@ from vllm.v1.worker.gpu.sample.logits_processor.interface import (
 )
 
 if TYPE_CHECKING:
-    import torch
-
     from vllm.config import VllmConfig
     from vllm.sampling_params import SamplingParams
     from vllm.v1.worker.gpu.sample.logits_processor.interface import (
@@ -37,6 +39,7 @@ if TYPE_CHECKING:
         LogitsProcRequestState,
     )
 
+logger = init_logger(__name__)
 
 _BEGIN = "whisper_timestamp_begin"
 _NO_TIMESTAMPS = "whisper_no_timestamps_token_id"
@@ -45,15 +48,37 @@ _MAX_INITIAL = "whisper_max_initial_timestamp_index"
 
 
 class WhisperTimestampLogitsProcessor(LogitsProcessor):
-    """Per-row Whisper timestamp mask. See ``whisper_timestamp``."""
+    """Per-row Whisper timestamp mask. See ``whisper_timestamp``.
+
+    Slot config lives in GPU tensors filled from pinned host memory when the
+    request is admitted. ``apply`` only indexes those tensors. It does not
+    build a tensor from a Python list, which would sync the host to the GPU
+    on every step.
+    """
 
     def __init__(
         self,
         vllm_config: VllmConfig,
         req_states: LogitsProcRequestState,
     ) -> None:
+        del vllm_config
         self.req_states = req_states
-        self._cfg: list[dict[str, Any] | None] = [None] * req_states.max_num_reqs
+        n = req_states.max_num_reqs
+        device = req_states.device
+        pin = device.type == "cuda" and torch.cuda.is_available()
+        self._begin_cpu = torch.zeros(n, dtype=torch.long, pin_memory=pin)
+        self._no_ts_cpu = torch.zeros(n, dtype=torch.long, pin_memory=pin)
+        self._eos_cpu = torch.zeros(n, dtype=torch.long, pin_memory=pin)
+        self._cap_cpu = torch.full((n,), -1, dtype=torch.long, pin_memory=pin)
+        self._active_cpu = torch.zeros(n, dtype=torch.bool, pin_memory=pin)
+        self._active_np = self._active_cpu.numpy()
+        self._begin_gpu = torch.zeros(n, dtype=torch.long, device=device)
+        self._no_ts_gpu = torch.zeros(n, dtype=torch.long, device=device)
+        self._eos_gpu = torch.zeros(n, dtype=torch.long, device=device)
+        self._cap_gpu = torch.full((n,), -1, dtype=torch.long, device=device)
+        self._active_gpu = torch.zeros(n, dtype=torch.bool, device=device)
+        self._dirty = False
+        self._copy_non_blocking = device.type == "cuda"
 
     @classmethod
     def validate_params(cls, sampling_params: SamplingParams) -> None:
@@ -70,68 +95,92 @@ class WhisperTimestampLogitsProcessor(LogitsProcessor):
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         extra = sampling_params.extra_args or {}
         if _NO_TIMESTAMPS not in extra or _EOS not in extra:
-            self._cfg[req_idx] = None
+            self._clear_slot(req_idx)
             return False
         no_timestamps = int(extra[_NO_TIMESTAMPS])
-        self._cfg[req_idx] = {
-            "timestamp_begin": int(extra.get(_BEGIN, no_timestamps + 1)),
-            "no_timestamps_token_id": no_timestamps,
-            "eos_token_id": int(extra[_EOS]),
-            "max_initial_timestamp_index": (
-                None if extra.get(_MAX_INITIAL) is None else int(extra[_MAX_INITIAL])
-            ),
-        }
+        cap = extra.get(_MAX_INITIAL)
+        self._begin_cpu[req_idx] = int(extra.get(_BEGIN, no_timestamps + 1))
+        self._no_ts_cpu[req_idx] = no_timestamps
+        self._eos_cpu[req_idx] = int(extra[_EOS])
+        self._cap_cpu[req_idx] = -1 if cap is None else int(cap)
+        self._active_np[req_idx] = True
+        self._dirty = True
         return True
 
+    def apply_staged_writes(self) -> None:
+        if not self._dirty:
+            return
+        non_blocking = self._copy_non_blocking
+        self._begin_gpu.copy_(self._begin_cpu, non_blocking=non_blocking)
+        self._no_ts_gpu.copy_(self._no_ts_cpu, non_blocking=non_blocking)
+        self._eos_gpu.copy_(self._eos_cpu, non_blocking=non_blocking)
+        self._cap_gpu.copy_(self._cap_cpu, non_blocking=non_blocking)
+        self._active_gpu.copy_(self._active_cpu, non_blocking=non_blocking)
+        self._dirty = False
+
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
-        import torch
+        try:
+            return self._apply_impl(logits, ctx)
+        except Exception:
+            # A bad row used to raise out of the sampler and kill every
+            # request on the engine. Leave this step unmasked instead.
+            logger.exception(
+                "Whisper timestamp processor failed; leaving this step's "
+                "logits unchanged."
+            )
+            return logits
 
+    def _apply_impl(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
         n = len(ctx.idx_mapping_np)
-        if n == 0:
+        if n == 0 or not self._active_np[ctx.idx_mapping_np].any():
             return logits
-        active_l: list[bool] = []
-        begin_l: list[int] = []
-        no_ts_l: list[int] = []
-        eos_l: list[int] = []
-        cap_l: list[int] = []
-        any_active = False
-        for slot in ctx.idx_mapping_np:
-            cfg = self._cfg[int(slot)]
-            if cfg is None:
-                active_l.append(False)
-                begin_l.append(0)
-                no_ts_l.append(0)
-                eos_l.append(0)
-                cap_l.append(-1)
-                continue
-            any_active = True
-            active_l.append(True)
-            begin_l.append(int(cfg["timestamp_begin"]))
-            no_ts_l.append(int(cfg["no_timestamps_token_id"]))
-            eos_l.append(int(cfg["eos_token_id"]))
-            cap = cfg["max_initial_timestamp_index"]
-            cap_l.append(-1 if cap is None else int(cap))
-        if not any_active:
-            return logits
-
-        device = logits.device
-        slots = torch.tensor(ctx.idx_mapping_np, dtype=torch.long, device=device)
-        prompt_lens = self.req_states.prompt_len.gpu[slots].to(dtype=torch.long)
-        seq_lens = torch.tensor(
-            ctx.seq_lens_upper_bound_np, dtype=torch.long, device=device
+        # CUDA graphs pad seq_lens_upper_bound past the real request count.
+        # idx_mapping and pos are one entry per real request (no spec decode).
+        n = min(
+            n,
+            logits.shape[0],
+            int(ctx.idx_mapping.shape[0]),
+            int(ctx.pos.shape[0]),
         )
+        if n == 0 or not self._active_np[ctx.idx_mapping_np[:n]].any():
+            return logits
+        slots = ctx.idx_mapping[:n]
+        prompt_lens = self.req_states.prompt_len.gpu[slots].to(dtype=torch.long)
+        # Exact length of the token being sampled. pos is already on device.
+        seq_lens = ctx.pos[:n].to(dtype=torch.long) + 1
         token_ids = self.req_states.all_token_ids.gpu[slots]
-        return apply_whisper_timestamp_logits_batch(
+        uniform = self._uniform_begin(ctx.idx_mapping_np[:n])
+        apply_whisper_timestamp_logits_batch(
             token_ids,
-            logits,
+            logits[:n],
             prompt_lens,
             seq_lens,
-            torch.tensor(begin_l, dtype=torch.long, device=device),
-            torch.tensor(no_ts_l, dtype=torch.long, device=device),
-            torch.tensor(eos_l, dtype=torch.long, device=device),
-            torch.tensor(cap_l, dtype=torch.long, device=device),
-            torch.tensor(active_l, dtype=torch.bool, device=device),
+            self._begin_gpu[slots],
+            self._no_ts_gpu[slots],
+            self._eos_gpu[slots],
+            self._cap_gpu[slots],
+            self._active_gpu[slots],
+            uniform_timestamp_begin=uniform,
         )
+        return logits
+
+    def _uniform_begin(self, idx_np: np.ndarray) -> int | None:
+        active = self._active_np[idx_np]
+        if not active.any():
+            return None
+        begins = self._begin_cpu.numpy()[idx_np][active]
+        first = int(begins[0])
+        if np.all(begins == first):
+            return first
+        return None
+
+    def _clear_slot(self, req_idx: int) -> None:
+        self._active_np[req_idx] = False
+        self._begin_cpu[req_idx] = 0
+        self._no_ts_cpu[req_idx] = 0
+        self._eos_cpu[req_idx] = 0
+        self._cap_cpu[req_idx] = -1
+        self._dirty = True
 
 
 def _require_int(extra: dict[str, Any], key: str) -> None:

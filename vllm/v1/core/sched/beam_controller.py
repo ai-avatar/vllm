@@ -11,6 +11,7 @@ processed logprobs.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -65,6 +66,9 @@ class BeamSearchController:
         # Block tables moved aside for a fork. Freed on the next update, after
         # the worker has copied the partial blocks.
         self.pending_holds: list[str] = []
+        # Scheduler outputs that scheduled beam rows and have not been applied
+        # yet. While this is non-empty, beam rows stay on that phase.
+        self.inflight_outputs: set[int] = set()
 
     def owns(self, req_id: str) -> bool:
         return req_id in self.req_to_group
@@ -131,15 +135,19 @@ class BeamSearchController:
                 # A fork that runs out of blocks used to raise out of
                 # update_from_output and kill every in-flight request.
                 logger.exception(
-                    "Beam group %s failed; aborting it so the engine stays up.",
+                    "Beam group %s failed; stopping it so the engine stays up.",
                     group.request_id,
                 )
                 if group.request_id in self.groups:
                     try:
-                        self._abort_into(group, outputs)
+                        self._error_into(
+                            group,
+                            outputs,
+                            f"Beam group {group.request_id} failed and was stopped.",
+                        )
                     except Exception:
                         logger.exception(
-                            "Failed to abort beam group %s.", group.request_id
+                            "Failed to stop beam group %s.", group.request_id
                         )
                         self._forget_group(group.request_id)
 
@@ -161,8 +169,27 @@ class BeamSearchController:
                     expanded.append(member)
         return expanded
 
+    def outstanding_child_slots(self) -> int:
+        """Slots still owed to groups whose parent is already running.
+
+        Siblings are created one or two steps after the parent is admitted.
+        Those slots have to stay reserved across ``schedule`` calls, or the
+        next call gives them to someone else and the fork aborts empty.
+        """
+        running = {req.request_id for req in self.scheduler.running}
+        total = 0
+        for group in self.groups.values():
+            if group.request_id not in running:
+                continue
+            total += max(0, group.width - len(group.slots))
+        return total
+
     def admission(self, req_id: str, num_running: int) -> str:
         """Whether a waiting beam parent may take a running slot.
+
+        ``num_running`` includes parents already running, sibling slots
+        reserved by ``outstanding_child_slots``, and siblings reserved for
+        parents admitted earlier in this ``schedule`` call.
 
         Returns ``admit``, ``wait`` (rows are busy; leave it queued), or
         ``reject`` (``beam_width`` can never fit in ``--max-num-seqs``).
@@ -176,6 +203,28 @@ class BeamSearchController:
         if num_running + group.width > limit:
             return "wait"
         return "admit"
+
+    def note_beam_step(self, step_id: int) -> None:
+        """Remember a scheduler output that contains beam rows."""
+        self.inflight_outputs.add(step_id)
+
+    def complete_beam_step(self, step_id: int) -> None:
+        """The output has been applied. Beam rows may run again."""
+        self.inflight_outputs.discard(step_id)
+
+    def beam_step_in_flight(self) -> bool:
+        return bool(self.inflight_outputs)
+
+    def defer_beam_row(self, req_id: str) -> bool:
+        """Skip this running beam row while another beam step is in flight.
+
+        Async scheduling would otherwise run half the groups on each step.
+        """
+        return bool(self.inflight_outputs) and self.owns(req_id)
+
+    def hold_new_beam(self, req_id: str) -> bool:
+        """Keep a new beam parent queued so it joins the current beam phase."""
+        return bool(self.inflight_outputs) and req_id in self.groups
 
     def reserved_child_slots(self, req_id: str) -> int:
         """Running slots a just-admitted parent will need for its siblings."""
@@ -244,17 +293,141 @@ class BeamSearchController:
             item for item in self.pending_reassigns if item.req_id not in gone
         ]
 
-    def _abort_into(
-        self, group: BeamGroup, outputs: dict[int, list[EngineCoreOutput]]
+    def _error_into(
+        self,
+        group: BeamGroup,
+        outputs: dict[int, list[EngineCoreOutput]],
+        message: str,
     ) -> None:
+        """Stop the group with an error. Never an empty abort."""
         outputs[group.client_index].append(
             EngineCoreOutput(
                 request_id=group.request_id,
                 new_token_ids=[],
-                finish_reason=FinishReason.ABORT,
+                finish_reason=FinishReason.ERROR,
+                error=RequestError(code="generation_error", message=message),
             )
         )
-        self._release_slots(group, RequestStatus.FINISHED_ABORTED, emit=False)
+        self._release_slots(group, RequestStatus.FINISHED_ERROR, emit=False)
+
+    def requeue_group(self, req_id: str) -> list[str]:
+        """Put the whole group back on the waiting queue, from its prompt.
+
+        Preempting one beam and recomputing it would desynchronize the others.
+        The parent is preempted. Siblings are dropped. No client output is
+        emitted; the search starts again when the parent is admitted.
+        """
+        group_id = self.req_to_group.get(req_id)
+        if group_id is None or group_id not in self.groups:
+            return []
+        group = self.groups[group_id]
+        scheduler = self.scheduler
+        removed = list(group.slots)
+        parent = scheduler.requests.get(group.request_id)
+        if parent is None:
+            survivor = next(
+                (
+                    scheduler.requests[slot]
+                    for slot in removed
+                    if slot in scheduler.requests
+                ),
+                None,
+            )
+            if survivor is None:
+                self._forget_group(group_id)
+                return removed
+            # The original id was dropped when that beam lost. Rebuild it
+            # from a survivor so the prompt and encoder inputs stay.
+            parent = Request(
+                request_id=group.request_id,
+                prompt_token_ids=list(survivor.prompt_token_ids or []),
+                sampling_params=survivor.sampling_params,
+                pooling_params=None,
+                client_index=group.client_index,
+                arrival_time=survivor.arrival_time,
+                mm_features=survivor.mm_features,
+                lora_request=survivor.lora_request,
+                priority=survivor.priority,
+            )
+            parent.status = RequestStatus.RUNNING
+            scheduler.requests[group.request_id] = parent
+        for slot in removed:
+            if slot == group.request_id:
+                continue
+            self._drop_slot(slot, RequestStatus.FINISHED_ABORTED)
+        parent.replace_output_tokens([])
+        parent.block_hashes.clear()
+        self._preempt_running_request(parent)
+        group.slots = [group.request_id]
+        group.generated = [[]]
+        group.cum_logprobs = [0.0]
+        group.finished.clear()
+        group.pending.clear()
+        group.next_child = 0
+        self.req_to_group[group.request_id] = group.request_id
+        self.install_ids.discard(group.request_id)
+        gone = set(removed)
+        self.pending_reassigns = [
+            item for item in self.pending_reassigns if item.req_id not in gone
+        ]
+        return removed
+
+    def _preempt_running_request(self, request: Request) -> None:
+        scheduler = self.scheduler
+        scheduler.running = [
+            req for req in scheduler.running if req.request_id != request.request_id
+        ]
+        preempt = getattr(scheduler, "_preempt_request", None)
+        if preempt is not None:
+            if request.status != RequestStatus.RUNNING:
+                request.status = RequestStatus.RUNNING
+            preempt(request, time.time())
+            return
+        request.status = RequestStatus.PREEMPTED
+        request.num_computed_tokens = 0
+        request.num_output_placeholders = 0
+        waiting = getattr(scheduler, "waiting", None)
+        if waiting is not None:
+            waiting.prepend_request(request)
+
+    def _next_kv_victim(self, group: BeamGroup) -> Request | None:
+        """Non-beam requests first, then the newest other beam row."""
+        scheduler = self.scheduler
+        can_free = getattr(scheduler, "_request_blocks_can_be_freed", None)
+        group_ids = set(group.slots)
+
+        def usable(request: Request) -> bool:
+            if request.request_id in group_ids:
+                return False
+            return can_free is None or can_free(request)
+
+        running = [req for req in scheduler.running if usable(req)]
+        non_beam = [req for req in running if not self.owns(req.request_id)]
+        if non_beam:
+            return non_beam[-1]
+        beam_rows = [req for req in running if self.owns(req.request_id)]
+        if beam_rows:
+            return beam_rows[-1]
+        return None
+
+    def _preempt_until_forks_fit(
+        self, group: BeamGroup, planned: list[tuple[str, int]]
+    ) -> bool:
+        """Free blocks the way a failed ``allocate_slots`` does.
+
+        Returns false when the group itself cannot fit, even alone.
+        """
+        tried: set[str] = set()
+        while not self._forks_fit(planned):
+            victim = self._next_kv_victim(group)
+            if victim is None or victim.request_id in tried:
+                return False
+            tried.add(victim.request_id)
+            if self.owns(victim.request_id):
+                self.requeue_group(victim.request_id)
+            else:
+                self._preempt_running_request(victim)
+        return True
 
     def abort_group(self, req_id: str) -> list[str]:
         """Free the whole group. The client output is flushed on the next update."""
@@ -291,9 +464,14 @@ class BeamSearchController:
         group.pending.clear()
         if any(not pairs for pairs in per_beam):
             logger.error(
-                "Beam group %s sampled without logprobs; aborting.", group.request_id
+                "Beam group %s sampled without logprobs; stopping it.",
+                group.request_id,
             )
-            self.abort_group(group.request_id)
+            self._error_into(
+                group,
+                outputs,
+                f"Beam group {group.request_id} sampled without logprobs.",
+            )
             return
         result = select_beams(
             per_beam,
@@ -321,6 +499,21 @@ class BeamSearchController:
     ) -> None:
         scheduler = self.scheduler
         old_slots = list(group.slots)
+        free = max(0, scheduler.max_num_running_reqs - len(scheduler.running))
+        # Existing slots are reused. Only a beam past that needs a new row.
+        if len(live) > len(old_slots) + free:
+            live = list(live[: len(old_slots) + free])
+        if not live:
+            self._error_into(
+                group,
+                outputs,
+                (
+                    f"No free sequence slot for beam group {group.request_id} "
+                    f"(beam_width={group.width}, "
+                    f"--max-num-seqs={scheduler.max_num_running_reqs})."
+                ),
+            )
+            return
         kv_len = {
             slot: scheduler.requests[slot].num_computed_tokens for slot in old_slots
         }
@@ -344,12 +537,14 @@ class BeamSearchController:
             dest_id = dest_for_index[index]
             if not (dest_id == source_slot and source_slot not in preserved_ids):
                 planned.append((source_slot, kv_len[source_slot]))
-        if not self._forks_fit(planned):
-            logger.warning(
-                "Not enough free KV blocks to fork beam group %s; aborting the group.",
-                group.request_id,
+        if not self._forks_fit(planned) and not self._preempt_until_forks_fit(
+            group, planned
+        ):
+            self._error_into(
+                group,
+                outputs,
+                f"Not enough free KV blocks to fork beam group {group.request_id}.",
             )
-            self._abort_into(group, outputs)
             return
 
         preserved: dict[str, str] = {}
@@ -369,13 +564,10 @@ class BeamSearchController:
                 source_id = preserved.get(source_slot, source_slot)
                 dest_id = dest_for_index[index]
                 created = dest_id is None
+                if created and not self._has_room(group):
+                    # The beams already installed stay. Never finish empty.
+                    break
                 if created:
-                    if not self._has_room(group):
-                        for extra in created_ids:
-                            self._drop_slot(extra, RequestStatus.FINISHED_ABORTED)
-                        self.pending_holds.extend(preserved.values())
-                        self._abort_into(group, outputs)
-                        return
                     dest = self._new_child(parent, group)
                     dest_id = dest.request_id
                     created_ids.append(dest_id)
@@ -405,6 +597,17 @@ class BeamSearchController:
                 new_cum.append(choice.cum_logprob)
 
             self.pending_holds.extend(preserved.values())
+            if not new_slots:
+                self._error_into(
+                    group,
+                    outputs,
+                    (
+                        f"No free sequence slot for beam group {group.request_id} "
+                        f"(beam_width={group.width}, "
+                        f"--max-num-seqs={scheduler.max_num_running_reqs})."
+                    ),
+                )
+                return
             kept = set(new_slots)
             for slot in old_slots:
                 if slot not in kept:
@@ -414,7 +617,7 @@ class BeamSearchController:
             group.cum_logprobs = new_cum
         except ValueError:
             logger.exception(
-                "Beam group %s ran out of KV blocks while forking; aborting it.",
+                "Beam group %s ran out of KV blocks while forking; stopping it.",
                 group.request_id,
             )
             for extra in created_ids:
@@ -422,7 +625,11 @@ class BeamSearchController:
             for hold in preserved.values():
                 scheduler.kv_cache_manager.free_request_id(hold)
             if group.request_id in self.groups:
-                self._abort_into(group, outputs)
+                self._error_into(
+                    group,
+                    outputs,
+                    f"Not enough free KV blocks to fork beam group {group.request_id}.",
+                )
 
     def _emit_and_release(
         self, group: BeamGroup, outputs: dict[int, list[EngineCoreOutput]]

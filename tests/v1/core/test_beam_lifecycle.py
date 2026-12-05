@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Regressions for engine beam search after the A100 run.
+"""Regressions for engine beam search after the A100 runs.
 
-KV exhaustion aborts the group. Client abort drops the group. A beam wider
-than --max-num-seqs is rejected. The finished hypothesis keeps its last word.
+KV exhaustion stops the group with an error, or preempts someone else.
+Client abort drops the group. A beam wider than --max-num-seqs is rejected.
+Sibling slots stay reserved. The finished hypothesis keeps its last word.
 """
 
 from collections import defaultdict
@@ -104,7 +105,7 @@ def test_reassign_replaces_the_slots_stale_argmax():
     assert int(last[0, 0]) == 0
 
 
-def test_kv_shortage_aborts_the_group_and_leaves_the_engine_up():
+def test_kv_shortage_is_an_error_when_the_group_cannot_fit_alone():
     controller, sched, _parent = _controller()
     sched.kv_cache_manager.allow = False
     live = [
@@ -116,7 +117,11 @@ def test_kv_shortage_aborts_the_group_and_leaves_the_engine_up():
     assert sched.kv_cache_manager.forks == []
     assert "parent" not in controller.groups
     assert controller.req_to_group == {}
-    assert outputs[0][0].finish_reason == FinishReason.ABORT
+    output = outputs[0][0]
+    assert output.finish_reason == FinishReason.ERROR
+    assert output.error is not None
+    assert "KV" in output.error.message
+    assert output.finish_reason != FinishReason.ABORT
 
 
 def test_kv_raise_during_fork_is_caught():
@@ -131,7 +136,10 @@ def test_kv_raise_during_fork_is_caught():
     controller._install_live(controller.groups["parent"], live, outputs)
     assert "parent" not in controller.groups
     assert controller.req_to_group == {}
-    assert outputs[0][0].finish_reason == FinishReason.ABORT
+    output = outputs[0][0]
+    assert output.finish_reason == FinishReason.ERROR
+    assert output.error is not None
+    assert "KV" in output.error.message
 
 
 def test_drop_finished_clears_groups_without_freeing_twice():
@@ -220,3 +228,126 @@ def test_beam_rows_skip_async_placeholders():
     assert beam_row_skips_async_placeholder(_Owns(), "parent") is True
     assert beam_row_skips_async_placeholder(_Owns(), "other") is False
     assert beam_row_skips_async_placeholder(None, "parent") is False
+
+
+class _Wait:
+    def __init__(self) -> None:
+        self.items: list[Request] = []
+
+    def prepend_request(self, request: Request) -> None:
+        self.items.insert(0, request)
+
+
+def test_outstanding_child_slots_block_over_admission():
+    # max_num_seqs=16, eight beam-2 parents, then more beam-2 requests.
+    sched = _Sched(max_seqs=16)
+    controller = BeamSearchController(sched)
+    for i in range(8):
+        req = _request(f"p{i}", width=2)
+        sched.requests[req.request_id] = req
+        controller.register(req)
+        occupied = len(sched.running) + controller.outstanding_child_slots()
+        assert controller.admission(req.request_id, occupied) == "admit"
+        sched.running.append(req)
+    assert controller.outstanding_child_slots() == 8
+    extra = _request("extra", width=2)
+    sched.requests["extra"] = extra
+    controller.register(extra)
+    occupied = len(sched.running) + controller.outstanding_child_slots()
+    assert occupied == 16
+    assert controller.admission("extra", occupied) == "wait"
+
+    # The reserved slots were given away. Installing must not abort empty.
+    for i in range(8):
+        greedy = _request(f"g{i}", width=1)
+        greedy.sampling_params = SamplingParams(max_tokens=4)
+        sched.requests[greedy.request_id] = greedy
+        sched.running.append(greedy)
+    assert len(sched.running) == 16
+    live = [
+        BeamChoice(tokens=[7], cum_logprob=-0.1, parent_index=0),
+        BeamChoice(tokens=[8], cum_logprob=-0.2, parent_index=0),
+    ]
+    outputs: dict[int, list] = defaultdict(list)
+    controller._install_live(controller.groups["p0"], live, outputs)
+    finished = [item for batch in outputs.values() for item in batch]
+    assert finished == []
+    assert controller.groups["p0"].slots == ["p0"]
+    assert controller.groups["p0"].generated == [[7]]
+    assert all(item.finish_reason != FinishReason.ABORT for item in finished)
+    assert all(item.new_token_ids for item in finished)
+
+
+def test_kv_pressure_preempts_a_non_beam_request_then_forks():
+    controller, sched, _parent = _controller()
+    greedy = _request("greedy", width=1)
+    greedy.sampling_params = SamplingParams(max_tokens=4)
+    sched.requests["greedy"] = greedy
+    sched.running.append(greedy)
+    sched.waiting = _Wait()
+    state = {"free": 0}
+
+    def can_fork(_forks: list[tuple[str, int]]) -> bool:
+        return state["free"] >= 1
+
+    def preempt(request: Request, _timestamp: float) -> None:
+        request.status = RequestStatus.PREEMPTED
+        request.num_computed_tokens = 0
+        state["free"] += 1
+        sched.waiting.prepend_request(request)
+
+    sched.kv_cache_manager.can_fork_beams = can_fork
+    sched._preempt_request = preempt
+    live = [
+        BeamChoice(tokens=[7], cum_logprob=-0.1, parent_index=0),
+        BeamChoice(tokens=[8], cum_logprob=-0.2, parent_index=0),
+    ]
+    outputs: dict[int, list] = defaultdict(list)
+    controller._install_live(controller.groups["parent"], live, outputs)
+    assert [item.finish_reason for batch in outputs.values() for item in batch] == []
+    assert greedy.status == RequestStatus.PREEMPTED
+    assert "parent" in controller.groups
+    assert len(controller.groups["parent"].slots) == 2
+    assert controller.groups["parent"].generated == [[7], [8]]
+    assert sched.kv_cache_manager.forks
+
+
+def test_requeue_group_restarts_from_the_prompt():
+    controller, sched, parent = _controller()
+    sched.waiting = _Wait()
+    child = _request("parent#b1", width=2)
+    sched.requests[child.request_id] = child
+    sched.running.append(child)
+    parent.replace_output_tokens([9, 8])
+    group = controller.groups["parent"]
+    group.slots = ["parent", child.request_id]
+    group.generated = [[9], [8]]
+    group.cum_logprobs = [-0.1, -0.2]
+    controller.req_to_group[child.request_id] = "parent"
+    removed = controller.requeue_group("parent")
+    assert set(removed) == {"parent", "parent#b1"}
+    assert parent.status == RequestStatus.PREEMPTED
+    assert parent.num_output_tokens == 0
+    assert parent.num_computed_tokens == 0
+    assert group.slots == ["parent"]
+    assert group.generated == [[]]
+    assert group.cum_logprobs == [0.0]
+    assert child.request_id not in sched.requests
+    assert all(req.request_id != "parent" for req in sched.running)
+    assert sched.waiting.items[0].request_id == "parent"
+
+
+def test_inflight_beam_step_holds_one_phase():
+    controller, _sched, _parent = _controller()
+    assert controller.beam_step_in_flight() is False
+    controller.note_beam_step(11)
+    assert controller.defer_beam_row("parent") is True
+    assert controller.defer_beam_row("greedy") is False
+    assert controller.hold_new_beam("parent") is True
+    assert controller.hold_new_beam("greedy") is False
+    controller.note_beam_step(12)
+    controller.complete_beam_step(11)
+    assert controller.beam_step_in_flight() is True
+    controller.complete_beam_step(12)
+    assert controller.beam_step_in_flight() is False
+    assert controller.defer_beam_row("parent") is False
