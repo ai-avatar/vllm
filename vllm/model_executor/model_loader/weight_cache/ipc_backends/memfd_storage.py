@@ -97,7 +97,9 @@ def materialize_pinned_cpu_storages(
             # Release the old pinned allocation before copying the next table.
             storages[index] = record.storage
             del storage
-            torch.accelerator.empty_host_cache()
+            # Added in torch 2.12. 2.11 releases the storage above without it.
+            if hasattr(torch.accelerator, "empty_host_cache"):
+                torch.accelerator.empty_host_cache()
         else:
             record = StorageRecord(owner=storage, storage=storage)
         records.append(record)
