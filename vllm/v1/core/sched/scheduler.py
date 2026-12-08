@@ -241,6 +241,11 @@ class Scheduler(SchedulerInterface):
 
         # req_id -> Request
         self.requests: dict[str, Request] = {}
+        self.beam_controller = None
+        if self.scheduler_config.beam_search_impl == "engine":
+            from vllm.v1.core.sched.beam_controller import BeamSearchController
+
+            self.beam_controller = BeamSearchController(self)
         # Scheduling policy
         try:
             self.policy = SchedulingPolicy(self.scheduler_config.policy)
@@ -278,6 +283,7 @@ class Scheduler(SchedulerInterface):
 
         # Preemptions since the last make_stats(), for the preemption counter.
         self._num_preempted_reqs = 0
+        self._logits_processor_failures = 0
 
         # Counter for requests waiting for streaming input. Used to calculate
         # number of unfinished requests
@@ -848,6 +854,27 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
+            if self.beam_controller is not None and self.beam_controller.defer_beam_row(
+                request.request_id
+            ):
+                # A beam step is still in flight. Scheduling this group now
+                # would split the beams across two phases. Greedy rows in
+                # this loop still run and fill the gap.
+                req_index += 1
+                continue
+
+            if (
+                self.beam_controller is not None
+                and self.beam_controller.owns(request.request_id)
+                and token_budget
+                < self.beam_controller.unscheduled_count(
+                    request.request_id, num_scheduled_tokens
+                )
+            ):
+                # A beam group steps together. Scheduling a subset would mix
+                # logprobs from different timesteps.
+                req_index += 1
+                continue
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -933,11 +960,37 @@ class Scheduler(SchedulerInterface):
                     # Preempt the lowest-priority request.
                     if self.policy == SchedulingPolicy.PRIORITY:
                         preempted_req = max(
-                            self.running,
+                            self._preempt_candidates(),
                             key=lambda r: (r.priority, r.arrival_time),
                         )
                     else:
-                        preempted_req = self.running[-1]
+                        preempted_req = self._preempt_candidates()[-1]
+
+                    if self.beam_controller is not None and self.beam_controller.owns(
+                        preempted_req.request_id
+                    ):
+                        # Re-prefilling one beam would desync the group.
+                        # Requeue every beam in it, from the prompt.
+                        requeued = set(
+                            self.beam_controller.requeue_group(preempted_req.request_id)
+                        )
+                        restored = self._unschedule_ids(
+                            requeued,
+                            scheduled_running_reqs,
+                            num_scheduled_tokens,
+                            req_to_new_blocks,
+                            scheduled_spec_decode_tokens,
+                            scheduled_encoder_inputs,
+                        )
+                        token_budget += restored
+                        input_budget += restored
+                        if request.request_id in requeued:
+                            break
+                        try:
+                            req_index = self.running.index(request)
+                        except ValueError:
+                            break
+                        continue
 
                     # A deferred free will not help with immediate allocation.
                     if not self._request_blocks_can_be_freed(preempted_req):
@@ -984,7 +1037,21 @@ class Scheduler(SchedulerInterface):
                                         preempted_encoder_inputs
                                     )
                     else:
-                        preempted_req = self.running.pop()
+                        victim_index = self.running.index(preempted_req)
+                        del self.running[victim_index]
+                        if victim_index < req_index:
+                            req_index -= 1
+                        if preempted_req in scheduled_running_reqs:
+                            restored = self._unschedule_ids(
+                                {preempted_req.request_id},
+                                scheduled_running_reqs,
+                                num_scheduled_tokens,
+                                req_to_new_blocks,
+                                scheduled_spec_decode_tokens,
+                                scheduled_encoder_inputs,
+                            )
+                            token_budget += restored
+                            input_budget += restored
 
                     self._preempt_request(
                         preempted_req,
@@ -1095,10 +1162,23 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            # Slots a beam parent will use for siblings that are not running yet.
+            # Seed with groups already running: their siblings are created
+            # only after the next sample, and this counter used to reset
+            # every call and give those slots away.
+            beam_slots_reserved = (
+                self.beam_controller.outstanding_child_slots()
+                if self.beam_controller is not None
+                else 0
+            )
             while True:
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
-                num_running = len(self.running) + self.num_waiting_for_streaming_input
+                num_running = (
+                    len(self.running)
+                    + self.num_waiting_for_streaming_input
+                    + beam_slots_reserved
+                )
                 loads_only = (
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
@@ -1130,6 +1210,27 @@ class Scheduler(SchedulerInterface):
                 if not ready_to_schedule:
                     skip_request(request_queue)
                     continue
+
+                if self.beam_controller is not None:
+                    decision = self.beam_controller.admission(
+                        request.request_id, num_running
+                    )
+                    if decision == "admit" and self.beam_controller.hold_new_beam(
+                        request.request_id
+                    ):
+                        # Join the beam phase instead of the gap step.
+                        decision = "wait"
+                    if decision == "reject":
+                        request = request_queue.pop_request()
+                        self.deferred_waiting.discard(request)
+                        self.beam_controller.reject_unfittable(request)
+                        request.status = RequestStatus.FINISHED_ERROR
+                        self._free_request(request)
+                        continue
+                    if decision == "wait":
+                        # beam_width fits in --max-num-seqs, but not right now.
+                        skip_request(request_queue)
+                        continue
 
                 if request.num_stale_output_tokens and not request.drop_stale_output:
                     # Deliverable stale output still in flight: resuming now
@@ -1625,6 +1726,10 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.pop_request()
                 self.deferred_waiting.discard(request)
                 self.running.append(request)
+                if self.beam_controller is not None:
+                    beam_slots_reserved += self.beam_controller.reserved_child_slots(
+                        request.request_id
+                    )
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
@@ -1712,6 +1817,21 @@ class Scheduler(SchedulerInterface):
             self.running
         )
 
+        # Beam children are already RUNNING but the worker has never seen them.
+        # Send them as new requests, with the full forked block table.
+        install_reqs: list[Request] = []
+        if self.beam_controller is not None and self.beam_controller.install_ids:
+            still_running: list[Request] = []
+            for req in scheduled_running_reqs:
+                if req.request_id in self.beam_controller.install_ids:
+                    install_reqs.append(req)
+                else:
+                    still_running.append(req)
+            scheduled_running_reqs = still_running
+            self.beam_controller.install_ids.difference_update(
+                req.request_id for req in install_reqs
+            )
+
         # Construct the scheduler output.
         new_reqs_data = [
             NewRequestData.from_request(
@@ -1722,6 +1842,15 @@ class Scheduler(SchedulerInterface):
             )
             for req in scheduled_new_reqs
         ]
+        new_reqs_data.extend(
+            NewRequestData.from_request(
+                req,
+                self.kv_cache_manager.get_block_ids(req.request_id),
+                req.prefill_token_ids,
+                uses_mrope=self.model_uses_mrope,
+            )
+            for req in install_reqs
+        )
 
         with record_function_or_nullcontext("schedule: make_cached_request_data"):
             cached_reqs_data = self._make_cached_request_data(
@@ -1816,6 +1945,13 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
         )
+        if self.beam_controller is not None:
+            scheduler_output.beam_reassigns = self.beam_controller.take_reassigns(
+                set(num_scheduled_tokens)
+            )
+            scheduler_output.beam_select = self.beam_controller.plan_select(
+                num_scheduled_tokens
+            )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -1855,6 +1991,11 @@ class Scheduler(SchedulerInterface):
             and not self._has_decode_awaiting_cadence()
         ):
             self._idle_step = scheduler_output
+        if self.beam_controller is not None and any(
+            self.beam_controller.owns(req_id)
+            for req_id in scheduler_output.num_scheduled_tokens
+        ):
+            self.beam_controller.note_beam_step(id(scheduler_output))
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -1869,6 +2010,40 @@ class Scheduler(SchedulerInterface):
         if not self.needs_kv_cache_zeroing:
             return None
         return new_block_ids_to_zero or None
+
+    def _preempt_candidates(self) -> list[Request]:
+        """Running requests preemption may evict. Beam groups are last.
+
+        Re-prefilling one beam desynchronizes the group, so a non-beam request
+        is preempted first when one exists.
+        """
+        if self.beam_controller is None:
+            return self.running
+        non_beam = [
+            req for req in self.running if not self.beam_controller.owns(req.request_id)
+        ]
+        return non_beam or self.running
+
+    def _unschedule_ids(
+        self,
+        request_ids: set[str],
+        scheduled_running_reqs: list[Request],
+        num_scheduled_tokens: dict[str, int],
+        req_to_new_blocks: dict,
+        scheduled_spec_decode_tokens: dict[str, list[int]],
+        scheduled_encoder_inputs: dict[str, list[int]],
+    ) -> int:
+        """Drop ``request_ids`` from this step's scheduled sets. Returns tokens."""
+        restored = 0
+        for req in list(scheduled_running_reqs):
+            if req.request_id not in request_ids:
+                continue
+            scheduled_running_reqs.remove(req)
+            restored += num_scheduled_tokens.pop(req.request_id, 0)
+            req_to_new_blocks.pop(req.request_id, None)
+            scheduled_spec_decode_tokens.pop(req.request_id, None)
+            scheduled_encoder_inputs.pop(req.request_id, None)
+        return restored
 
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
@@ -2395,6 +2570,25 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        if self.beam_controller is not None:
+            # Drop this step before any work that might schedule again.
+            self.beam_controller.complete_beam_step(id(scheduler_output))
+            self.beam_controller.set_gpu_results(model_runner_output.beam_select or {})
+        raw_processor_errors = dict(model_runner_output.logits_processor_errors or {})
+        beam_group_errors: dict[str, str] = {}
+        if self.beam_controller is not None:
+            beam_group_errors, logits_processor_errors = (
+                self.beam_controller.split_processor_errors(raw_processor_errors)
+            )
+        else:
+            logits_processor_errors = raw_processor_errors
+        failed_logits_processor_ids = set(logits_processor_errors)
+        if self.beam_controller is not None and beam_group_errors:
+            # A beam row's id is a sibling slot. Fail every slot, and finish
+            # the client request, not the slot.
+            failed_logits_processor_ids.update(
+                self.beam_controller.expand_ids(list(beam_group_errors))
+            )
         # A step with tokens can make schedule() produce work again.
         if (
             scheduler_output.total_num_scheduled_tokens
@@ -2484,6 +2678,9 @@ class Scheduler(SchedulerInterface):
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
                 # skip failed or rescheduled requests from KV load failure
                 continue
+            if req_id in failed_logits_processor_ids:
+                # The logits processor failed this request. Do not sample it.
+                continue
             if request is None or request.is_finished():
                 # The request is already finished. This can happen if the
                 # request is aborted while the model is executing it (e.g.,
@@ -2562,6 +2759,24 @@ class Scheduler(SchedulerInterface):
             prefill_stats = None
             watermarking = None
             status_before_stop = request.status
+
+            if (
+                self.beam_controller is not None
+                and self.beam_controller.owns(request.request_id)
+                and new_token_ids
+                and not output_is_stale
+            ):
+                # The worker sampled an argmax. Beam search replaces it from
+                # the logprob row, so the token must not be appended here.
+                # A device step already chose the token; skip the host lists.
+                if not self.beam_controller.has_gpu_result(request.request_id):
+                    row = (
+                        logprobs.slice_request(req_index, len(new_token_ids))
+                        if logprobs
+                        else None
+                    )
+                    self.beam_controller.stash(request, row)
+                continue
 
             # Check for stop and update request status.
             if new_token_ids:
@@ -2729,6 +2944,12 @@ class Scheduler(SchedulerInterface):
                 assert not prompt_logprobs_tensors
                 assert prompt_token_id_logprobs is None
 
+        if self.beam_controller is not None:
+            if beam_group_errors:
+                self.beam_controller.fail_groups(beam_group_errors, outputs)
+                self._logits_processor_failures += len(beam_group_errors)
+            self.beam_controller.advance(outputs)
+
         # Remove stopped requests from their queues, then enqueue the ones
         # that continue, so each ends up in exactly one queue.
         if stopped_running_reqs:
@@ -2743,6 +2964,13 @@ class Scheduler(SchedulerInterface):
 
         request_errors = self.grammar_compile_error_reqs
         self.grammar_compile_error_reqs = {}
+        for req_id, message in logits_processor_errors.items():
+            request_errors[req_id] = RequestError(
+                code="generation_error",
+                message=message,
+            )
+        if logits_processor_errors:
+            self._logits_processor_failures += len(logits_processor_errors)
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()
@@ -3236,6 +3464,17 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
+            if (
+                self.beam_controller is None
+                and request.sampling_params is not None
+                and request.sampling_params.beam_width
+            ):
+                logger.warning_once(
+                    "SamplingParams.beam_width is set but --beam-search-impl "
+                    "is frontend; the width is ignored and the request is sampled."
+                )
+            if self.beam_controller is not None:
+                self.beam_controller.register(request)
             if self.connector is not None:
                 # Before enqueueing: may_load_async can use what this records.
                 self.connector.on_new_request(request)
@@ -3274,11 +3513,13 @@ class Scheduler(SchedulerInterface):
         """
         assert RequestStatus.is_finished(finished_status)
         if isinstance(request_ids, str):
-            request_ids = (request_ids,)
+            request_ids = [request_ids]
         elif request_ids is not None:
-            request_ids = set(request_ids)
+            request_ids = list(request_ids)
         else:
-            request_ids = self.requests.keys()
+            request_ids = list(self.requests.keys())
+        if self.beam_controller is not None:
+            request_ids = self.beam_controller.expand_ids(request_ids)
 
         running_requests_to_remove = set()
         waiting_requests_to_remove = []
@@ -3324,6 +3565,11 @@ class Scheduler(SchedulerInterface):
             self._free_request(request, delay_free_blocks=delay_free_blocks)
             if delay_free_blocks:
                 self._aborted_kv_loads.add(request.request_id)
+
+        if self.beam_controller is not None:
+            # KV slots are already freed. Drop the group so abort does not
+            # leave groups and req_to_group registered.
+            self.beam_controller.drop_finished(list(request_ids))
 
         return valid_requests
 
@@ -3614,6 +3860,10 @@ class Scheduler(SchedulerInterface):
         num_running, num_waiting = self.get_request_counts()
         num_deferred = len(self.deferred_waiting)
         num_preempted_reqs, self._num_preempted_reqs = self._num_preempted_reqs, 0
+        num_logits_processor_failures, self._logits_processor_failures = (
+            self._logits_processor_failures,
+            0,
+        )
         queued_workload = None
         if self.queued_workload_tally is not None:
             queued_workload = self.queued_workload_tally.summary()
@@ -3622,6 +3872,7 @@ class Scheduler(SchedulerInterface):
             num_waiting_reqs=num_waiting - num_deferred,
             num_skipped_waiting_reqs=num_deferred,
             num_preempted_reqs=num_preempted_reqs,
+            num_logits_processor_failures=num_logits_processor_failures,
             num_kv_fetch_reqs_by_stage=self._kv_fetch_counts.copy(),
             kv_cache_usage=self.kv_cache_manager.usage,
             prefix_cache_stats=prefix_cache_stats,

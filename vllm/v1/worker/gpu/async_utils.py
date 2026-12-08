@@ -127,6 +127,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        beam_select_gpu: object | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -140,6 +141,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
+        self._beam_select_cpu = None
         self._has_fault: torch.Tensor | None = None
         self._has_fault_gpu: torch.Tensor | None = None
         if check_ep_fault:
@@ -189,6 +191,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 )
             if self._has_fault_gpu is not None:
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
+            self._beam_select_cpu = None
+            if beam_select_gpu is not None:
+                self._beam_select_cpu = beam_select_gpu.to_cpu_nonblocking()
             self.copy_event.record(copy_stream)
 
     def get_output(self) -> ModelRunnerOutput:
@@ -230,6 +235,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
 
         if self.logprobs_tensors is not None:
             self.model_runner_output.logprobs = self.logprobs_tensors.tolists()
+        if self._beam_select_cpu is not None:
+            self.model_runner_output.beam_select = self._beam_select_cpu.to_results()
         self.model_runner_output.prompt_logprobs_dict = self.prompt_logprobs_dict
         self.model_runner_output.prompt_token_id_logprobs_dict = (
             self.prompt_token_id_logprobs_dict

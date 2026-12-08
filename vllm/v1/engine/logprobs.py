@@ -355,7 +355,9 @@ class LogprobsProcessor:
         packed_logprobs: LogprobsLists | None = None,
         output_idx: int = 0,
     ) -> None:
-        if packed_logprobs is not None and self.num_logprobs is not None:
+        if output.beam_cumulative_logprob is not None:
+            self.cumulative_logprob = output.beam_cumulative_logprob
+        elif packed_logprobs is not None and self.num_logprobs is not None:
             sample_logprobs = packed_logprobs.slice_request(output_idx)
             num_tokens = len(output.new_token_ids)
             if len(sample_logprobs.logprobs) > num_tokens:

@@ -217,6 +217,7 @@ class TranslationRequest(OpenAIBaseModel):
             temperature=temperature,
             watermarking=self.watermarking,
             length_penalty=self.length_penalty,
+            patience=1.0,
             include_stop_str_in_output=self.include_stop_str_in_output,
         )
 

@@ -442,6 +442,10 @@ class InprocClient(EngineCoreClient):
         req, request_wave = self.engine_core.preprocess_add_request(request)
         self.engine_core.add_request(req, request_wave)
 
+    async def add_requests_async(self, requests: list[EngineCoreRequest]) -> None:
+        for request in requests:
+            self.add_request(request)
+
     def abort_requests(self, request_ids: list[str]) -> None:
         if len(request_ids) > 0:
             self.engine_core.abort_requests(request_ids)
@@ -1383,6 +1387,16 @@ class AsyncMPClient(MPClient):
         await self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
         self._ensure_output_queue_task()
 
+    async def add_requests_async(self, requests: list[EngineCoreRequest]) -> None:
+        """Add requests that must be scheduled in the same engine step."""
+        if not requests:
+            return
+        for request in requests:
+            request.client_index = self.client_index
+        packed = [_with_packed_prompt(request) for request in requests]
+        await self._send_input(EngineCoreRequestType.ADD_BATCH, packed)
+        self._ensure_output_queue_task()
+
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         if request_ids and not self.resources.engine_dead:
             await self._send_input(EngineCoreRequestType.ABORT, request_ids)
@@ -1703,6 +1717,21 @@ class DPAsyncMPClient(AsyncMPClient):
         request = _with_packed_prompt(request)
         await self._send_input(EngineCoreRequestType.ADD, request, chosen_engine)
 
+        self._ensure_output_queue_task()
+
+    async def add_requests_async(self, requests: list[EngineCoreRequest]) -> None:
+        # Every beam of a step has to hit the same engine.
+        if not requests:
+            return
+        self._ensure_stats_update_task()
+        for request in requests:
+            request.current_wave = self.current_wave
+            request.client_index = self.client_index
+        chosen_engine = self.get_core_engine_for_request(requests[0])
+        packed = [_with_packed_prompt(request) for request in requests]
+        await self._send_input(
+            EngineCoreRequestType.ADD_BATCH, packed, chosen_engine
+        )
         self._ensure_output_queue_task()
 
     def get_core_engine_for_request(self, request: EngineCoreRequest):

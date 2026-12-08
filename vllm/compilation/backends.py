@@ -33,6 +33,7 @@ from vllm.logging_utils import lazy
 from vllm.platforms import current_platform
 from vllm.tracing import instrument, instrument_manual
 from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.utils.torch_version import is_torch_equal_or_newer
 
 from .caching import (
     VllmSerializableFunction,
@@ -581,12 +582,17 @@ def split_graph(
     # the semantics of the graph will change when we
     # have mutations in the graph
     with _use_lazy_graph_module(True):
+        # tuple_return exists only on torch >= 2.12. Passing it on 2.11
+        # raises TypeError during piecewise compile.
+        tuple_return_kwarg = (
+            {"tuple_return": True} if is_torch_equal_or_newer("2.12.0.dev") else {}
+        )
         split_gm = torch.fx.passes.split_module.split_module(
             graph,
             None,
             lambda node: node_to_subgraph_id[node],
             keep_original_order=True,
-            tuple_return=True,
+            **tuple_return_kwarg,
         )
 
     outputs = []

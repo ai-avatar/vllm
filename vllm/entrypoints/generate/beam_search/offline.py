@@ -23,6 +23,8 @@ from vllm.v1.structured_output.backend_types import StructuredOutputBackend
 from vllm.v1.structured_output.request import get_structured_output_key
 from vllm.v1.structured_output.utils import allocate_token_bitmask
 
+from vllm.v1.core.sched.beam import select_beams
+
 from .utils import (
     BeamSearchInstance,
     BeamSearchOutput,
@@ -188,6 +190,9 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                         structured_output_backend=structured_output_backend,
                         structured_output_key=structured_output_key,
                         structured_output_bitmask=structured_output_bitmask,
+                        max_tokens=max_tokens,
+                        patience=params.patience,
+                        include_stop=params.include_stop_str_in_output,
                     )
                     if should_stop:
                         break
@@ -223,6 +228,9 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
         structured_output_backend: StructuredOutputBackend | None,
         structured_output_key: tuple | None,
         structured_output_bitmask: torch.Tensor | None,
+        max_tokens: int = 0,
+        patience: float = math.inf,
+        include_stop: bool = False,
     ) -> bool:
         """Run one token step of beam search across a batch of instances.
 
@@ -332,6 +340,21 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                 instance.beams = []
                 continue
 
+            if math.isfinite(patience):
+                self._advance_ct2_instance(
+                    instance,
+                    all_beams[start:end],
+                    output[start:end],
+                    allowed_sets[start:end],
+                    eos_token_ids,
+                    ignore_eos,
+                    beam_width,
+                    max_tokens,
+                    patience,
+                    include_stop,
+                )
+                continue
+
             instance_new_beams = []
             for i in range(start, end):
                 current_beam = all_beams[i]
@@ -383,7 +406,80 @@ class BeamSearchOfflineMixin(OfflineInferenceMixin):
                 else:
                     instance.beams.append(beam)
 
+        if math.isfinite(patience) and all(
+            not instance.beams for instance in instances_batch
+        ):
+            return True
         return False
+
+    def _advance_ct2_instance(
+        self,
+        instance: BeamSearchInstance,
+        beams: list[BeamSearchSequence],
+        output: list[RequestOutput | None],
+        allowed_sets: list[set[int] | None],
+        eos_token_ids: set[int],
+        ignore_eos: bool,
+        beam_width: int,
+        max_tokens: int,
+        patience: float,
+        include_stop: bool,
+    ) -> None:
+        rows: list[list[tuple[int, float]]] = []
+        for result, allowed in zip(output, allowed_sets):
+            row: dict = {}
+            if result is not None and result.outputs[0].logprobs is not None:
+                row = result.outputs[0].logprobs[0]
+            if allowed is not None:
+                row = {token: score for token, score in row.items() if token in allowed}
+            rows.append(
+                [(int(token), float(score.logprob)) for token, score in row.items()]
+            )
+        prompt_len = len(beams[0].tokens) - len(beams[0].logprobs)
+        room = self.model_config.max_model_len - len(beams[0].tokens)
+        generated_before = len(beams[0].logprobs)
+        step_max = max_tokens if room > 1 else generated_before + 1
+        selected = select_beams(
+            rows,
+            [beam.tokens[prompt_len:] for beam in beams],
+            [beam.cum_logprob for beam in beams],
+            beam_width=beam_width,
+            eos_token_ids=eos_token_ids,
+            generated_before=generated_before,
+            max_tokens=step_max,
+            patience=patience,
+            existing_finished=len(instance.completed),
+            ignore_eos=ignore_eos,
+        )
+        prompt_ids = beams[0].tokens[:prompt_len]
+        for hyp in selected.finished:
+            tokens = list(hyp.tokens)
+            if tokens and tokens[-1] in eos_token_ids and not include_stop:
+                tokens = tokens[:-1]
+            instance.completed.append(
+                BeamSearchSequence(
+                    orig_prompt=beams[0].orig_prompt,
+                    tokens=prompt_ids + tokens,
+                    logprobs=[{}] * len(hyp.tokens),
+                    cum_logprob=hyp.cum_logprob,
+                    finish_reason=hyp.finish_reason,
+                    stop_reason=hyp.tokens[-1] if hyp.finish_reason == "stop" else None,
+                )
+            )
+        instance.beams = []
+        if selected.stop:
+            return
+        for choice in selected.live:
+            parent = beams[choice.parent_index]
+            instance.beams.append(
+                BeamSearchSequence(
+                    orig_prompt=parent.orig_prompt,
+                    tokens=prompt_ids + list(choice.tokens),
+                    logprobs=parent.logprobs + [{}],
+                    lora_request=parent.lora_request,
+                    cum_logprob=choice.cum_logprob,
+                )
+            )
 
     def _init_beam_search_structured_output(
         self,

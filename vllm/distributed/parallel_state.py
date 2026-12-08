@@ -2663,7 +2663,10 @@ def cleanup_dist_env_and_memory(shutdown_ray: bool = False):
 
             reset_buffer_cache()
         torch.accelerator.empty_cache()
-        torch.accelerator.empty_host_cache()
+        # empty_host_cache was added in torch 2.12. On 2.11 this line
+        # raised AttributeError and hid the error that triggered shutdown.
+        if hasattr(torch.accelerator, "empty_host_cache"):
+            torch.accelerator.empty_host_cache()
 
     logger.debug_once("[shutdown] Distributed: cleanup complete")
 

@@ -82,18 +82,25 @@ class EncoderDecoderModelState(ModelState):
             req_encoder_inputs = scheduled_encoder_inputs.get(req_id, [])
             if req_encoder_inputs:
                 encoder_inputs[req_id] = req_encoder_inputs
-        _, mm_kwargs = self.encoder_runner.prepare_mm_inputs(encoder_inputs)
+        # prepare_mm_inputs skips hashes already in the encoder cache. Those
+        # still need a tensor here so cross-attention KV is written; only the
+        # encoder forward is skipped.
+        mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(encoder_inputs)
         if mm_kwargs:
-            # Encoder-decoder models consume encoder outputs through the
-            # `encoder_outputs` forward kwarg, not `inputs_embeds`. Single modality
-            # so execute_mm_encoder preserves request order; use its return value
-            # directly. No need to store in encoder_cache: cross-attention K/V are
-            # written to the KV cache on the first step; decode steps use the cache.
             with self.encoder_runner.timed_encoder_operation(encoder_inputs.keys()):
-                self.encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
-        else:
-            # Decode steps: encoder K/V are in cross-attention KV cache.
-            self.encoder_outputs = []
+                fresh = self.encoder_runner.execute_mm_encoder(mm_kwargs)
+            for mm_hash, tensor in zip(mm_hashes, fresh):
+                self.encoder_cache.encoder_outputs[mm_hash] = tensor
+        outputs: list[torch.Tensor] = []
+        for req_id, input_ids in encoder_inputs.items():
+            features = self.encoder_cache.mm_features[req_id]
+            for input_id in input_ids:
+                cached = self.encoder_cache.encoder_outputs.get(
+                    features[input_id].identifier
+                )
+                if cached is not None:
+                    outputs.append(cached)
+        self.encoder_outputs = outputs
         return None
 
     def prepare_inputs(

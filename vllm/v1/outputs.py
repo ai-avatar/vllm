@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NamedTuple, TypeAlias
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias
 
 import numpy as np
 import torch
@@ -355,6 +355,12 @@ class ModelRunnerOutput:
 
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
+
+    # req_id -> message. The scheduler finishes these with FinishReason.ERROR.
+    logits_processor_errors: dict[str, str] | None = None
+
+    # req_id -> DeviceBeamStep. Filled after the async copy, not on device.
+    beam_select: Any | None = None
 
     @staticmethod
     def with_kv_conn_output_only(

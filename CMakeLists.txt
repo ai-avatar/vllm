@@ -1415,12 +1415,22 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 endif()
 
 # DeepGEMM and DeepSelect host code uses C++20 <format>, which libstdc++
-# provides only from GCC 13 onward.
+# provides only from GCC 13 onward. Those projects compile only for SM90
+# and newer, so an 8.x build (A100, L4) can use GCC 12.
+set(_VLLM_NEEDS_GCC13 OFF)
+foreach(_vllm_arch ${CUDA_ARCHS})
+  string(REGEX MATCH "^[0-9]+\\.[0-9]+" _vllm_arch_num "${_vllm_arch}")
+  if(_vllm_arch_num AND _vllm_arch_num VERSION_GREATER_EQUAL "9.0")
+    set(_VLLM_NEEDS_GCC13 ON)
+  endif()
+endforeach()
 if (VLLM_GPU_LANG STREQUAL "CUDA"
+    AND _VLLM_NEEDS_GCC13
     AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
     AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "13")
   message(FATAL_ERROR
-    "GCC >= 13 is required to build vLLM with CUDA (found ${CMAKE_CXX_COMPILER_VERSION}). "
+    "GCC >= 13 is required to build vLLM with CUDA for compute capability >= 9.0 "
+    "(found ${CMAKE_CXX_COMPILER_VERSION}, architectures ${CUDA_ARCHS}). "
     "The DeepGEMM and DeepSelect dependencies use C++20 <format> in host code, "
     "which libstdc++ does not provide before GCC 13. "
     "See: https://github.com/vllm-project/vllm/issues/58158")

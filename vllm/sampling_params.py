@@ -435,6 +435,20 @@ class SamplingParams(
     thinking_token_budget: int | None = None
     """Maximum number of tokens allowed for thinking operations."""
 
+    beam_width: int | None = None
+    """With ``--beam-search-impl engine``, run this request as a beam group of
+    this width. ``None`` or 1 keeps ordinary sampling. The flag defaults to
+    ``frontend``, which ignores the field."""
+    length_penalty: float = 1.0
+    """Length penalty for engine beam search. 1 is CTranslate2's default.
+    The length counts generated tokens, including a trailing EOS."""
+    beam_patience: float = 1.0
+    """Stop engine beam search once ``round(beam_width * beam_patience)``
+    finished hypotheses exist. 1 matches faster-whisper."""
+    beam_num_return: int = 1
+    """How many finished hypotheses engine beam search may keep. The request
+    returns the best one."""
+
     repetition_detection: RepetitionDetectionParams | None = None
     """Parameters for detecting repetitive N-gram patterns in output tokens.
     If such repetition is detected, generation will be ended early. LLMs can
@@ -668,6 +682,37 @@ class SamplingParams(
 
     def _verify_args(self) -> None:
         _verify_num_sequences(self.n, "n")
+        if self.beam_width is not None:
+            if self.beam_width < 1:
+                raise VLLMValidationError(
+                    f"beam_width must be at least 1, got {self.beam_width}.",
+                    parameter="beam_width",
+                    value=self.beam_width,
+                )
+            if self.n > 1:
+                raise VLLMValidationError(
+                    "beam_width cannot be combined with n > 1.",
+                    parameter="beam_width",
+                    value=self.beam_width,
+                )
+            if self.structured_outputs is not None:
+                raise VLLMValidationError(
+                    "beam_width does not support structured outputs.",
+                    parameter="beam_width",
+                    value=self.beam_width,
+                )
+            if not math.isfinite(self.length_penalty):
+                raise VLLMValidationError(
+                    f"length_penalty must be finite, got {self.length_penalty}.",
+                    parameter="length_penalty",
+                    value=self.length_penalty,
+                )
+            if self.beam_patience <= 0:
+                raise VLLMValidationError(
+                    f"beam_patience must be positive, got {self.beam_patience}.",
+                    parameter="beam_patience",
+                    value=self.beam_patience,
+                )
         if self.extra_args:
             self._verify_extra_args()
         if not -2.0 <= self.presence_penalty <= 2.0:
@@ -1507,6 +1552,10 @@ class BeamSearchParams(
     """Exponent on the number of generated tokens (including a final EOS) that
     normalizes a beam's cumulative log-probability when ranking beams, as in
     Transformers. Values above 0 favor longer beams, below 0 shorter ones."""
+    patience: float = math.inf
+    """Stop after ``round(beam_width * patience)`` finished hypotheses, using
+    CTranslate2's rule. The default never stops early, so existing callers
+    keep searching until ``max_tokens``. Whisper passes 1."""
     include_stop_str_in_output: bool = False
     structured_outputs: StructuredOutputsParams | None = None
     skip_special_tokens: bool = True

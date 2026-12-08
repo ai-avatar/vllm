@@ -338,6 +338,15 @@ class EngineCoreOutput(
 
     aux_objects: list[tuple[str, int, int]] | None = None
 
+    # Engine beam search already removed the stop token from new_token_ids.
+    # The detokenizer must still decode the last content token. Appended last
+    # so array_like positional serialization stays compatible.
+    stop_token_omitted: bool = False
+
+    # Cumulative logprob of the winning engine beam hypothesis (including
+    # trailing EOS), sent when beam search finishes without per-step logprobs.
+    beam_cumulative_logprob: float | None = None
+
     @property
     def finished(self) -> bool:
         return self.finish_reason is not None
@@ -407,6 +416,10 @@ class EngineCoreRequestType(enum.Enum):
     EXECUTOR_FAILED = b"\x04"
     # Sentinel to wake up input_queue.get() during shutdown.
     WAKEUP = b"\x05"
+    # Several ADDs that must land in the same scheduler step. Beam search
+    # sends every beam of one step this way; separate ADDs can be stepped
+    # before the next one arrives.
+    ADD_BATCH = b"\x06"
 
 
 class ReconfigureDistributedRequest(msgspec.Struct):
