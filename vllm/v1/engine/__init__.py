@@ -343,6 +343,10 @@ class EngineCoreOutput(
     # so array_like positional serialization stays compatible.
     stop_token_omitted: bool = False
 
+    # Cumulative logprob of the winning engine beam hypothesis (including
+    # trailing EOS), sent when beam search finishes without per-step logprobs.
+    beam_cumulative_logprob: float | None = None
+
     @property
     def finished(self) -> bool:
         return self.finish_reason is not None

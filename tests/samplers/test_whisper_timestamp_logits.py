@@ -420,3 +420,183 @@ def test_timestamp_mass_can_be_disabled():
         logits[i] = 5.0
     scores = _apply([1], logits, detect_timestamp_from_logprob=False)
     assert math.isfinite(scores[1])
+
+
+def test_suppress_blank_masks_first_step_only():
+    import torch
+
+    from vllm.model_executor.models.whisper_timestamp import (
+        apply_whisper_timestamp_logits_batch,
+    )
+
+    blank = 2
+    # Step 0 with prompt-opened timestamp: EOS and blank are masked, other text stays.
+    step0 = _apply(
+        [],
+        prompt_last_token=TS0,
+        suppress_blank=True,
+        blank_token_id=blank,
+    )
+    assert math.isinf(step0[EOS]) and math.isinf(step0[blank])
+    assert math.isfinite(step0[1])
+    assert all(math.isinf(step0[i]) for i in range(TS0, VOCAB))
+
+    # Step 1: EOS and blank are unmasked again.
+    step1 = _apply(
+        [1],
+        prompt_last_token=TS0,
+        suppress_blank=True,
+        blank_token_id=blank,
+    )
+    assert math.isfinite(step1[EOS]) and math.isfinite(step1[blank])
+
+    # Batch tensor path matches Python on both timestamp and blank-only rows.
+    prompt_ts = [1, 3, TS0]
+    prompt_no_ts = [1, 3, NO_TS]
+    tokens = torch.tensor(
+        [
+            [*prompt_ts, 0, 0],
+            [*prompt_ts, 1, 0],
+            [*prompt_no_ts, 0, 0],
+            [*prompt_no_ts, 1, 0],
+        ],
+        dtype=torch.long,
+    )
+    logits = torch.tensor([_row()] * 4, dtype=torch.float32)
+    out = apply_whisper_timestamp_logits_batch(
+        tokens,
+        logits,
+        prompt_lens=torch.tensor([3, 3, 3, 3]),
+        seq_lens=torch.tensor([3, 4, 3, 4]),
+        timestamp_begin=torch.tensor([TS0] * 4),
+        no_timestamps_token_id=torch.tensor([NO_TS] * 4),
+        eos_token_id=torch.tensor([EOS] * 4),
+        max_initial_timestamp_index=torch.tensor([-1] * 4),
+        active=torch.tensor([True, True, False, False]),
+        detect_timestamp_from_logprob=False,
+        suppress_blank=torch.tensor([True, True, True, True]),
+        blank_token_id=torch.tensor([blank] * 4),
+    )
+    assert [math.isfinite(v) for v in out[0].tolist()] == [
+        math.isfinite(v) for v in step0
+    ]
+    assert [math.isfinite(v) for v in out[1].tolist()] == [
+        math.isfinite(v) for v in step1
+    ]
+    # Blank-only row at step 0 masks EOS and blank, leaves timestamps untouched.
+    no_ts_step0 = apply_whisper_timestamp_logits(
+        [],
+        _row(),
+        timestamp_begin=TS0,
+        no_timestamps_token_id=NO_TS,
+        eos_token_id=EOS,
+        suppress_blank=True,
+        blank_token_id=blank,
+        apply_timestamps=False,
+    )
+    assert [math.isfinite(v) for v in out[2].tolist()] == [
+        math.isfinite(v) for v in no_ts_step0
+    ]
+    assert all(math.isfinite(out[2, i].item()) for i in range(TS0, VOCAB))
+    # Blank-only row at step 1 is completely untouched.
+    assert all(math.isfinite(v) for v in out[3].tolist())
+
+
+def test_processor_suppress_blank_with_and_without_timestamps():
+    import torch
+
+    from vllm.model_executor.models.whisper_logits import (
+        WhisperTimestampLogitsProcessor,
+    )
+    from vllm.sampling_params import SamplingParams
+
+    blank = 2
+    with pytest.raises(ValueError, match="whisper_suppress_blank"):
+        WhisperTimestampLogitsProcessor.validate_params(
+            SamplingParams(
+                max_tokens=8,
+                extra_args={
+                    "whisper_suppress_blank": "yes",
+                    "whisper_eos_token_id": EOS,
+                },
+            )
+        )
+    with pytest.raises(ValueError, match="whisper_eos_token_id"):
+        WhisperTimestampLogitsProcessor.validate_params(
+            SamplingParams(
+                max_tokens=8,
+                extra_args={
+                    "whisper_suppress_blank": True,
+                    "whisper_blank_token_id": blank,
+                },
+            )
+        )
+
+    ts_and_blank = SamplingParams(
+        max_tokens=8,
+        extra_args={
+            "whisper_timestamp_begin": TS0,
+            "whisper_no_timestamps_token_id": NO_TS,
+            "whisper_eos_token_id": EOS,
+            "whisper_suppress_blank": True,
+            "whisper_blank_token_id": blank,
+        },
+    )
+    blank_only = SamplingParams(
+        max_tokens=8,
+        extra_args={
+            "whisper_eos_token_id": EOS,
+            "whisper_suppress_blank": True,
+            "whisper_blank_token_id": blank,
+        },
+    )
+    WhisperTimestampLogitsProcessor.validate_params(ts_and_blank)
+    WhisperTimestampLogitsProcessor.validate_params(blank_only)
+
+    class _Buf:
+        def __init__(self, tensor: torch.Tensor) -> None:
+            self.gpu = tensor
+
+    prompt_ts = [1, 3, TS0]
+    prompt_plain = [1, 3, NO_TS]
+    tokens = torch.tensor(
+        [
+            [*prompt_ts, 1, 0],
+            [*prompt_plain, 1, 0],
+            [*prompt_plain, 1, 0],
+        ],
+        dtype=torch.long,
+    )
+
+    class _State:
+        device = tokens.device
+        max_num_reqs = 3
+        prompt_len = _Buf(torch.tensor([3, 3, 3]))
+        all_token_ids = _Buf(tokens)
+
+    proc = WhisperTimestampLogitsProcessor(None, _State())
+    assert proc.add_request(0, ts_and_blank) is True
+    assert proc.add_request(1, blank_only) is True
+    assert proc.add_request(2, SamplingParams(max_tokens=8)) is False
+    proc.apply_staged_writes()
+
+    base = torch.tensor([_row()] * 3, dtype=torch.float32)
+    # Keep text mass above timestamp mass so detect_timestamp_from_logprob does
+    # not force all text tokens to -inf on step 1.
+    base[:, 1] = 20.0
+    out0 = proc.apply(base.clone(), _context(3, 3))
+    # Slot 0: timestamps + blank/EOS masked at step 0.
+    assert math.isinf(out0[0, EOS].item()) and math.isinf(out0[0, blank].item())
+    assert all(math.isinf(out0[0, i].item()) for i in range(TS0, VOCAB))
+    assert math.isfinite(out0[0, 1].item())
+    # Slot 1: blank/EOS masked at step 0, timestamps left open.
+    assert math.isinf(out0[1, EOS].item()) and math.isinf(out0[1, blank].item())
+    assert math.isfinite(out0[1, TS0].item()) and math.isfinite(out0[1, 1].item())
+    # Slot 2: inactive row untouched.
+    assert torch.equal(out0[2], base[2])
+
+    # Step 1 (seq_len=4): blank/EOS unmasked on both slots.
+    out1 = proc.apply(base.clone(), _context(3, 4))
+    assert math.isfinite(out1[0, EOS].item()) and math.isfinite(out1[0, blank].item())
+    assert torch.equal(out1[1], base[1])
+    assert torch.equal(out1[2], base[2])

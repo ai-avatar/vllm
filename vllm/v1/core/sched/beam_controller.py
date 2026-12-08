@@ -766,9 +766,11 @@ class BeamSearchController:
         # EOS is already removed from the token list. The detokenizer drops the
         # last id on STOP, which would then be a content token.
         stop_token_omitted = False
+        cum_logprob: float | None = None
         if best:
             hyp = best[0]
             tokens = list(hyp.tokens)
+            cum_logprob = float(hyp.cum_logprob)
             if tokens and tokens[-1] in group.eos_token_ids and not group.include_stop:
                 tokens = tokens[:-1]
                 stop_token_omitted = True
@@ -790,6 +792,7 @@ class BeamSearchController:
                 new_token_ids=tokens,
                 finish_reason=reason,
                 stop_token_omitted=stop_token_omitted,
+                beam_cumulative_logprob=cum_logprob,
             )
         )
         self._release_slots(group, status, emit=False)

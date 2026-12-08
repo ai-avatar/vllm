@@ -53,6 +53,9 @@ def apply_whisper_timestamp_logits(
     max_initial_timestamp_index: int | None = None,
     detect_timestamp_from_logprob: bool = True,
     prompt_last_token: int | None = None,
+    suppress_blank: bool = False,
+    blank_token_id: int | None = None,
+    apply_timestamps: bool = True,
 ) -> list[float]:
     """Return ``logits`` with illegal Whisper timestamp positions set to -inf.
 
@@ -63,6 +66,13 @@ def apply_whisper_timestamp_logits(
     """
     scores = list(logits)
     vocab = len(scores)
+    if suppress_blank and not generated:
+        if 0 <= eos_token_id < vocab:
+            scores[eos_token_id] = NEG_INF
+        if blank_token_id is not None and 0 <= blank_token_id < vocab:
+            scores[blank_token_id] = NEG_INF
+    if not apply_timestamps:
+        return scores
     if not 0 <= no_timestamps_token_id < vocab:
         raise ValueError(
             f"no_timestamps_token_id {no_timestamps_token_id} is outside vocab {vocab}"
@@ -150,6 +160,8 @@ def try_apply_whisper_timestamp_indexed(
     active: torch.Tensor,
     *,
     detect_timestamp_from_logprob: bool = True,
+    blank_token_id: torch.Tensor | None = None,
+    suppress_blank: torch.Tensor | None = None,
 ) -> bool:
     """Mask rows with one CUDA kernel. False leaves the torch path in place.
 
@@ -178,6 +190,7 @@ def try_apply_whisper_timestamp_indexed(
         if hist < width or vocab < 1:
             return False
         blocks = (vocab + _FUSED_BLOCK - 1) // _FUSED_BLOCK
+        use_sb = suppress_blank is not None and blank_token_id is not None
         _whisper_ts_fused_kernel[(logits.shape[0],)](
             logits,
             logits.stride(0),
@@ -191,12 +204,15 @@ def try_apply_whisper_timestamp_indexed(
             eos_token_id,
             max_initial_timestamp_index,
             active,
+            blank_token_id if use_sb else eos_token_id,
+            suppress_blank if use_sb else active,
             width,
             vocab,
             BLOCK=_FUSED_BLOCK,
             HIST=hist,
             NBLOCKS=blocks,
             DETECT=detect_timestamp_from_logprob,
+            USE_SUPPRESS_BLANK=use_sb,
         )
         return True
     except Exception:
@@ -217,12 +233,15 @@ def apply_whisper_timestamp_logits_batch(
     active: torch.Tensor,
     detect_timestamp_from_logprob: bool = True,
     uniform_timestamp_begin: int | None = None,
+    suppress_blank: torch.Tensor | None = None,
+    blank_token_id: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Mask a batch of rows with the same rules as the Python function.
 
     ``token_ids`` is ``[batch, seq]`` and already includes the decoder prompt.
     ``logits`` is updated in place. ``max_initial_timestamp_index`` uses ``-1``
-    when the cap is unset. Inactive rows are left unchanged.
+    when the cap is unset. Inactive rows are left unchanged unless
+    ``suppress_blank`` masks step 0.
     ``uniform_timestamp_begin`` is set when every active row shares that
     timestamp id, so the mass check can slice the vocab instead of masking it.
     """
@@ -276,6 +295,16 @@ def apply_whisper_timestamp_logits_batch(
         torch.where(advance, last_ts_id + 1, timestamp_begin),
     )
     force_first = active & (gen_len == 0) & ~prompt_opened
+    if suppress_blank is not None:
+        ban_blank_step = suppress_blank.to(device=device, dtype=torch.bool) & (
+            gen_len == 0
+        )
+    else:
+        ban_blank_step = torch.zeros(batch, dtype=torch.bool, device=device)
+    if blank_token_id is not None:
+        blank_ids = blank_token_id.to(device=device, dtype=torch.long)
+    else:
+        blank_ids = torch.full((batch,), -1, dtype=torch.long, device=device)
 
     _apply_structural_mask(
         scores,
@@ -288,6 +317,8 @@ def apply_whisper_timestamp_logits_batch(
         last_was_ts,
         penultimate_was_ts,
         force_first,
+        ban_blank_step,
+        blank_ids,
     )
     if detect_timestamp_from_logprob:
         _force_timestamp_mass(scores, active, timestamp_begin, uniform_timestamp_begin)
@@ -314,6 +345,8 @@ def _apply_structural_mask(
     last_was_ts: torch.Tensor,
     penultimate_was_ts: torch.Tensor,
     force_first: torch.Tensor,
+    ban_blank_step: torch.Tensor,
+    blank_ids: torch.Tensor,
 ) -> None:
     global _TRITON_MASK_FAILED
     if scores.is_cuda and HAS_TRITON and not _TRITON_MASK_FAILED:
@@ -329,6 +362,8 @@ def _apply_structural_mask(
                 last_was_ts,
                 penultimate_was_ts,
                 force_first,
+                ban_blank_step,
+                blank_ids,
             )
             return
         except Exception:
@@ -347,6 +382,8 @@ def _apply_structural_mask(
         last_was_ts,
         penultimate_was_ts,
         force_first,
+        ban_blank_step,
+        blank_ids,
     )
 
 
@@ -361,6 +398,8 @@ def _mask_torch(
     last_was_ts: torch.Tensor,
     penultimate_was_ts: torch.Tensor,
     force_first: torch.Tensor,
+    ban_blank_step: torch.Tensor,
+    blank_ids: torch.Tensor,
 ) -> None:
     batch, vocab = scores.shape
     device = scores.device
@@ -371,6 +410,11 @@ def _mask_torch(
     in_vocab = (no_timestamps_token_id >= 0) & (no_timestamps_token_id < vocab)
     safe_id = no_timestamps_token_id.clamp(0, vocab - 1)
     ban_no_ts[rows, safe_id] = active & in_vocab
+    ban_blank = torch.zeros_like(is_timestamp_col)
+    eos_in_vocab = (eos_token_id >= 0) & (eos_token_id < vocab)
+    ban_blank[rows, eos_token_id.clamp(0, vocab - 1)] |= ban_blank_step & eos_in_vocab
+    blank_in_vocab = (blank_ids >= 0) & (blank_ids < vocab)
+    ban_blank[rows, blank_ids.clamp(0, vocab - 1)] |= ban_blank_step & blank_in_vocab
     mask_all_ts = (active & last_was_ts & penultimate_was_ts).unsqueeze(1)
     mask_text = (active & last_was_ts & ~penultimate_was_ts).unsqueeze(1) & (
         vocab_ids < eos_token_id.unsqueeze(1)
@@ -384,6 +428,7 @@ def _mask_torch(
     mask_cap = has_cap.unsqueeze(1) & (vocab_ids > cap.unsqueeze(1))
     mask = (
         ban_no_ts
+        | ban_blank
         | (mask_all_ts & is_timestamp_col)
         | mask_text
         | mask_mono
@@ -433,6 +478,8 @@ def _mask_triton(
     last_was_ts: torch.Tensor,
     penultimate_was_ts: torch.Tensor,
     force_first: torch.Tensor,
+    ban_blank_step: torch.Tensor,
+    blank_ids: torch.Tensor,
 ) -> None:
     batch, vocab = scores.shape
     block = 1024
@@ -449,6 +496,8 @@ def _mask_triton(
         last_was_ts.to(torch.int32),
         penultimate_was_ts.to(torch.int32),
         force_first.to(torch.int32),
+        ban_blank_step.to(torch.int32),
+        blank_ids.to(torch.int32),
         vocab,
         BLOCK=block,
     )
@@ -469,11 +518,15 @@ if HAS_TRITON:
         last_was_ptr,
         penult_ptr,
         force_first_ptr,
+        ban_blank_ptr,
+        blank_ptr,
         vocab,
         BLOCK: tl.constexpr,
     ):
         row = tl.program_id(0)
-        if tl.load(active_ptr + row) == 0:
+        ts_active = tl.load(active_ptr + row)
+        ban_blank = tl.load(ban_blank_ptr + row)
+        if (ts_active == 0) and (ban_blank == 0):
             return
         cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
         mask = cols < vocab
@@ -486,13 +539,19 @@ if HAS_TRITON:
         last_was = tl.load(last_was_ptr + row)
         penult = tl.load(penult_ptr + row)
         force_first = tl.load(force_first_ptr + row)
-        ban = cols == no_ts
-        ban = ban | ((last_was != 0) & (penult != 0) & (cols >= begin))
-        ban = ban | ((last_was != 0) & (penult == 0) & (cols < eos))
-        ban = ban | ((cols >= begin) & (cols < floor))
-        ban = ban | ((force_first != 0) & (cols < begin))
+        blank = tl.load(blank_ptr + row)
+        ban_ts = cols == no_ts
+        ban_ts = ban_ts | ((last_was != 0) & (penult != 0) & (cols >= begin))
+        ban_ts = ban_ts | ((last_was != 0) & (penult == 0) & (cols < eos))
+        ban_ts = ban_ts | ((cols >= begin) & (cols < floor))
+        ban_ts = ban_ts | ((force_first != 0) & (cols < begin))
         has_cap = (force_first != 0) & (cap >= 0)
-        ban = ban | (has_cap & (cols > (begin + cap)))
+        ban_ts = ban_ts | (has_cap & (cols > (begin + cap)))
+        ban = (ts_active != 0) & ban_ts
+        ban_sb = (ban_blank != 0) & (
+            ((cols == eos) & (eos >= 0)) | ((cols == blank) & (blank >= 0))
+        )
+        ban = ban | ban_sb
         logits = tl.where(ban, float("-inf"), logits)
         tl.store(logits_ptr + row * logits_stride + cols, logits, mask=mask)
 
@@ -510,35 +569,43 @@ if HAS_TRITON:
         eos_ptr,
         cap_ptr,
         active_ptr,
+        blank_ptr,
+        suppress_blank_ptr,
         token_width,
         vocab,
         BLOCK: tl.constexpr,
         HIST: tl.constexpr,
         NBLOCKS: tl.constexpr,
         DETECT: tl.constexpr,
+        USE_SUPPRESS_BLANK: tl.constexpr,
     ):
         """History, structural mask, and timestamp-mass check in one launch."""
         row = tl.program_id(0)
         slot = tl.load(slots_ptr + row)
-        if tl.load(active_ptr + slot) == 0:
+        ts_active = tl.load(active_ptr + slot)
+        sb_active = tl.load(suppress_blank_ptr + slot) if USE_SUPPRESS_BLANK else 0
+        if (ts_active == 0) and (sb_active == 0):
             return
         # Token ids may be int64. Every value that lands in last_ts has to
         # stay int32, or the loop refuses to compile.
-        begin = tl.load(begin_ptr + slot).to(tl.int32)
-        no_ts = tl.load(no_ts_ptr + slot).to(tl.int32)
-        eos = tl.load(eos_ptr + slot).to(tl.int32)
-        cap = tl.load(cap_ptr + slot).to(tl.int32)
         prompt_len = tl.load(prompt_len_ptr + slot).to(tl.int32)
         seq_len = tl.load(pos_ptr + row).to(tl.int32) + 1
         seq_len = tl.minimum(tl.maximum(seq_len, 0), token_width)
         prompt_len = tl.minimum(tl.maximum(prompt_len, 0), token_width)
+        gen_len = tl.maximum(seq_len - prompt_len, 0)
+        if (ts_active == 0) and (gen_len > 0):
+            return
+        begin = tl.load(begin_ptr + slot).to(tl.int32)
+        no_ts = tl.load(no_ts_ptr + slot).to(tl.int32)
+        eos = tl.load(eos_ptr + slot).to(tl.int32)
+        cap = tl.load(cap_ptr + slot).to(tl.int32)
+        blank = tl.load(blank_ptr + slot).to(tl.int32) if USE_SUPPRESS_BLANK else -1
         token_row = token_ptr + slot * token_stride
         last_prompt_idx = tl.maximum(prompt_len - 1, 0)
         prompt_last = tl.load(
             token_row + last_prompt_idx, mask=prompt_len > 0, other=0
         ).to(tl.int32)
         prompt_opened = tl.where((prompt_len > 0) & (prompt_last >= begin), 1, 0)
-        gen_len = tl.maximum(seq_len - prompt_len, 0)
         end_idx = tl.maximum(seq_len - 1, 0)
         prev_idx = tl.maximum(seq_len - 2, 0)
         tok_end = tl.load(token_row + end_idx, mask=seq_len > 0, other=0).to(tl.int32)
@@ -565,6 +632,7 @@ if HAS_TRITON:
         )
         force_first = tl.where((gen_len == 0) & (prompt_opened == 0), 1, 0)
         no_ts_ok = (no_ts >= 0) & (no_ts < vocab)
+        ban_blank_step = (sb_active != 0) & (gen_len == 0)
         neg = -1.0e20
         text_max = neg
         ts_max = neg
@@ -573,37 +641,44 @@ if HAS_TRITON:
             mask = cols < vocab
             ptr = logits_ptr + row * logits_stride + cols
             logits = tl.load(ptr, mask=mask, other=0.0)
-            ban = (cols == no_ts) & no_ts_ok
-            ban = ban | ((last_was != 0) & (penult_was != 0) & (cols >= begin))
-            ban = ban | ((last_was != 0) & (penult_was == 0) & (cols < eos))
-            ban = ban | ((cols >= begin) & (cols < ts_floor))
-            ban = ban | ((force_first != 0) & (cols < begin))
+            ban_ts = (cols == no_ts) & no_ts_ok
+            ban_ts = ban_ts | ((last_was != 0) & (penult_was != 0) & (cols >= begin))
+            ban_ts = ban_ts | ((last_was != 0) & (penult_was == 0) & (cols < eos))
+            ban_ts = ban_ts | ((cols >= begin) & (cols < ts_floor))
+            ban_ts = ban_ts | ((force_first != 0) & (cols < begin))
             has_cap = (force_first != 0) & (cap >= 0)
-            ban = ban | (has_cap & (cols > (begin + cap)))
+            ban_ts = ban_ts | (has_cap & (cols > (begin + cap)))
+            ban = (ts_active != 0) & ban_ts
+            if USE_SUPPRESS_BLANK:
+                ban_sb = ban_blank_step & (
+                    ((cols == eos) & (eos >= 0)) | ((cols == blank) & (blank >= 0))
+                )
+                ban = ban | ban_sb
             logits = tl.where(ban, float("-inf"), logits)
             tl.store(ptr, logits, mask=mask)
             text_vals = tl.where(mask & (ban == 0) & (cols < begin), logits, neg)
             ts_vals = tl.where(mask & (ban == 0) & (cols >= begin), logits, neg)
             text_max = tl.maximum(text_max, tl.max(text_vals, axis=0))
             ts_max = tl.maximum(ts_max, tl.max(ts_vals, axis=0))
-        if DETECT:
-            # Second pass matches torch.logsumexp: max, then sum of exp.
-            ts_sum = 0.0
-            for block_id in range(NBLOCKS):
-                cols = block_id * BLOCK + tl.arange(0, BLOCK)
-                mask = cols < vocab
-                ptr = logits_ptr + row * logits_stride + cols
-                logits = tl.load(ptr, mask=mask, other=neg)
-                keep = mask & (cols >= begin) & (logits > -1.0e19)
-                shifted = tl.where(keep, tl.exp(logits - ts_max), 0.0)
-                ts_sum += tl.sum(shifted, axis=0)
-            ts_lse = tl.where(ts_sum > 0, ts_max + tl.log(ts_sum), float("-inf"))
-            text_cmp = tl.where(text_max > -1.0e19, text_max, float("-inf"))
-            do_force = (begin < vocab) & (ts_lse > text_cmp)
-            for block_id in range(NBLOCKS):
-                cols = block_id * BLOCK + tl.arange(0, BLOCK)
-                mask = cols < vocab
-                ptr = logits_ptr + row * logits_stride + cols
-                logits = tl.load(ptr, mask=mask, other=0.0)
-                logits = tl.where(do_force & (cols < begin), float("-inf"), logits)
-                tl.store(ptr, logits, mask=mask)
+        if DETECT:  # noqa: SIM102
+            if ts_active != 0:
+                # Second pass matches torch.logsumexp: max, then sum of exp.
+                ts_sum = 0.0
+                for block_id in range(NBLOCKS):
+                    cols = block_id * BLOCK + tl.arange(0, BLOCK)
+                    mask = cols < vocab
+                    ptr = logits_ptr + row * logits_stride + cols
+                    logits = tl.load(ptr, mask=mask, other=neg)
+                    keep = mask & (cols >= begin) & (logits > -1.0e19)
+                    shifted = tl.where(keep, tl.exp(logits - ts_max), 0.0)
+                    ts_sum += tl.sum(shifted, axis=0)
+                ts_lse = tl.where(ts_sum > 0, ts_max + tl.log(ts_sum), float("-inf"))
+                text_cmp = tl.where(text_max > -1.0e19, text_max, float("-inf"))
+                do_force = (begin < vocab) & (ts_lse > text_cmp)
+                for block_id in range(NBLOCKS):
+                    cols = block_id * BLOCK + tl.arange(0, BLOCK)
+                    mask = cols < vocab
+                    ptr = logits_ptr + row * logits_stride + cols
+                    logits = tl.load(ptr, mask=mask, other=0.0)
+                    logits = tl.where(do_force & (cols < begin), float("-inf"), logits)
+                    tl.store(ptr, logits, mask=mask)

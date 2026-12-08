@@ -612,3 +612,63 @@ def test_gpu_select_defaults_off(monkeypatch):
     assert controller.plan_select({"parent": 1}) is None
     monkeypatch.setenv("VLLM_BEAM_GPU_SELECT", "1")
     assert beam_gpu_select_enabled() is True
+
+
+def test_finished_beam_emits_cumulative_logprob_to_logprobs_processor():
+    import numpy as np
+
+    from vllm.v1.engine import EngineCoreRequest
+    from vllm.v1.engine.logprobs import LogprobsProcessor
+    from vllm.v1.outputs import LogprobsLists
+
+    controller, _sched, _parent = _controller()
+    group = controller.groups["parent"]
+    group.eos_token_ids = {2}
+    group.include_stop = False
+    group.finished = [
+        Hypothesis(tokens=[10, 11, 2], cum_logprob=-3.75, finish_reason="stop")
+    ]
+    outputs: dict[int, list] = defaultdict(list)
+    controller._emit_and_release(group, outputs)
+    output = outputs[0][0]
+    assert output.beam_cumulative_logprob == pytest.approx(-3.75)
+
+    # Even when packed_logprobs is present from another request in the same step
+    # (with an empty slice for this beam row), cumulative_logprob must carry the
+    # winning hypothesis score instead of staying 0.0.
+    empty_packed = LogprobsLists(
+        logprob_token_ids=np.empty((0, 0), dtype=np.int32),
+        logprobs=np.empty((0, 0), dtype=np.float32),
+        sampled_token_ranks=np.empty((0,), dtype=np.int32),
+        cu_num_generated_tokens=[0, 0],
+    )
+    req_with_lp = EngineCoreRequest(
+        request_id="parent",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        sampling_params=SamplingParams(max_tokens=8, logprobs=4, beam_width=2),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    proc_with_lp = LogprobsProcessor.from_new_request(None, req_with_lp)
+    proc_with_lp.update_from_output(output, empty_packed, 0)
+    assert proc_with_lp.cumulative_logprob == pytest.approx(-3.75)
+
+    # Also populates cumulative_logprob when per-token logprobs were not requested.
+    req_no_lp = EngineCoreRequest(
+        request_id="parent",
+        prompt_token_ids=[1, 2],
+        mm_features=None,
+        sampling_params=SamplingParams(max_tokens=8, beam_width=2),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    proc_no_lp = LogprobsProcessor.from_new_request(None, req_no_lp)
+    proc_no_lp.update_from_output(output, None, 0)
+    assert proc_no_lp.cumulative_logprob == pytest.approx(-3.75)
